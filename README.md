@@ -49,6 +49,7 @@ piperack --config examples/full_stack.toml
 - [Installation](docs/installation.md)
 - [Usage](docs/usage.md)
 - [Configuration](docs/configuration.md)
+- [Process dependencies](docs/dependencies.md) and [upgrading from 0.2.4](docs/upgrading.md).
 - [Architecture](docs/architecture.md)
 - [Testing](docs/testing.md)
 
@@ -86,8 +87,7 @@ cmd = "go run main.go"
 tags = ["backend"]
 # Block startup until dependencies are healthy.
 depends_on = ["postgres", "redis"]
-watch = ["*.go"] 
-json_log = true
+watch = ["*.go"]
 
 # 4. Frontend
 [[process]]

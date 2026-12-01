@@ -1199,18 +1199,20 @@ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 
 [[package]]
 name = "piperack"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "arboard",
  "clap",
  "crossterm",
+ "futures-util",
  "globset",
  "ignore",
  "libc",
  "notify",
  "ratatui",
  "regex",
+ "regex-syntax",
  "reqwest",
  "serde",
  "serde_json",
@@ -1218,6 +1220,8 @@ dependencies = [
  "strip-ansi-escapes",
  "tokio",
  "toml",
+ "unicode-segmentation",
+ "unicode-width",
  "windows-sys 0.52.0",
 ]
 

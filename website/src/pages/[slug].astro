@@ -1,0 +1,12 @@
+---
+import DocsLayout from '../layouts/DocsLayout.astro';
+import { docs } from '../docs';
+export function getStaticPaths() {
+  return docs.map((doc) => ({ params: { slug: doc.slug }, props: { doc } }));
+}
+const { doc } = Astro.props;
+const { Content } = doc;
+---
+<DocsLayout title={doc.title} current={doc.slug}>
+  <article><Content /></article>
+</DocsLayout>

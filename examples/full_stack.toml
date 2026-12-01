@@ -16,7 +16,6 @@ tags = ["db", "backend"]
 # Wait until this log line appears inside the JSON message
 ready_check = { log = "Database is ready" }
 # Parse JSON logs
-json_log = true
 watch = ["examples/mock_db.sh"]
 
 # 2. Redis - The cache (uses python to open a real port)
@@ -35,7 +34,6 @@ cmd = "bash examples/mock_api.sh"
 color = "green"
 tags = ["backend", "service"]
 depends_on = ["postgres", "redis"]
-json_log = true
 watch = ["examples/mock_api.sh"]
 
 # 4. Worker - Background tasks
@@ -46,7 +44,6 @@ color = "yellow"
 tags = ["backend", "worker"]
 depends_on = ["redis"]
 ready_check = { delay = 2000 }
-json_log = true
 watch = ["examples/mock_worker.sh"]
 
 # 5. Frontend - Dev server

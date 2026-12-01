@@ -8,31 +8,35 @@ mod ansi;
 mod clipboard;
 mod app;
 mod config;
+mod display;
 mod events;
 mod output;
 mod process;
-mod runner;
+mod supervisor;
 mod tui;
 mod update;
 mod watch;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::builder::styling::{AnsiColor, Effects, Style};
 use clap::builder::Styles;
 use clap::{CommandFactory, Parser, Subcommand};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
 use crate::app::{App, AppAction};
 use crate::config::ProcessConfig;
 use crate::events::{Event, ProcessSignal};
-use crate::output::StreamKind;
-use crate::process::{ProcessSpec, ProcessState, ProcessStatus};
-use crate::runner::{ProcessManager, ShutdownConfig};
+use crate::output::{strip_process_prefix, StreamKind};
+use crate::process::{ProcessSpec, ProcessState};
+use crate::supervisor::{ShutdownConfig, Supervisor};
 use crate::update::check_for_update;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -137,6 +141,12 @@ struct Cli {
     /// Restart CLI-defined processes on failure.
     #[arg(long)]
     restart_on_fail: bool,
+    /// Count exit code zero as a failure for CLI-defined processes.
+    #[arg(long)]
+    fail_on_zero: bool,
+    /// Allow CLI-defined processes to restart with unavailable dependencies.
+    #[arg(long)]
+    restart_ignores_deps: bool,
     /// Process definitions: --name <name> -- <cmd> [args...]
     #[arg(trailing_var_arg = true)]
     args: Vec<String>,
@@ -152,9 +162,16 @@ enum Commands {
     Banner,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Optional background work such as an offline DNS lookup must not delay exit.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse_from(inline_cli_args(std::env::args_os().collect()));
     if let Some(command) = &cli.command {
         match command {
             Commands::Help => {
@@ -172,7 +189,7 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let (specs, settings) = load_specs(&cli)?;
+    let (specs, settings, config_warnings) = load_specs(&cli)?;
     if specs.is_empty() {
         bail!("no processes defined (use piperack.toml or --name ... -- cmd)");
     }
@@ -181,13 +198,13 @@ async fn main() -> Result<()> {
     let (output_tx, mut output_rx) = mpsc::channel(256);
     spawn_update_check(event_tx.clone());
     let shutdown = ShutdownConfig::new(settings.shutdown_sigint_ms, settings.shutdown_sigterm_ms);
-    let mut manager = ProcessManager::new(
+    let mut manager = Supervisor::new(
         specs.clone(),
         event_tx.clone(),
         output_tx.clone(),
         shutdown,
-        !settings.no_ui,
-    );
+        !settings.no_ui && settings.log_file.is_none(),
+    )?;
     let mut app = App::new(
         specs,
         settings.max_lines,
@@ -196,8 +213,7 @@ async fn main() -> Result<()> {
     );
     let mut restart_attempts: HashMap<usize, u32> = HashMap::new();
 
-    manager.start_all().await?;
-
+    spawn_signal_listener(event_tx.clone())?;
     let mut terminal = if settings.no_ui {
         None
     } else {
@@ -212,428 +228,483 @@ async fn main() -> Result<()> {
     } else if settings.input_enabled {
         spawn_stdin_listener(event_tx.clone());
     }
-    watch::spawn_watchers(&app.processes, event_tx.clone());
-    spawn_signal_listener(event_tx.clone());
+    watch::spawn_watchers(
+        &app.processes,
+        settings.watch_directory.as_deref(),
+        &settings.watch_ignore,
+        event_tx.clone(),
+    );
 
     let mut ticker = tokio::time::interval(tick_rate);
     let mut result = Ok(());
     let mut output_state = OutputState::new(&app.processes, &settings);
-    let mut shutdown_in_progress = false;
+    for warning in config_warnings {
+        eprintln!("{}", warning.message);
+        if let Some(id) = warning.process.and_then(|name| app.processes.iter().position(|p| p.spec.name == name)) {
+            app.on_process_output(id, warning.message.clone(), StreamKind::Stderr);
+            output_state.log_event(id, &warning.message, &app, &settings);
+        } else if !settings.no_ui {
+            app.set_status_warning_for(warning.message, Duration::from_secs(10));
+        }
+    }
     let mut shutdown_started_at: Option<Instant> = None;
+    let mut shutdown_with_active_processes = false;
     const MIN_SHUTDOWN_DISPLAY: Duration = Duration::from_millis(1500);
     const MIN_SIGNAL_DISPLAY: Duration = Duration::from_millis(1500);
     const UPDATE_HINT_TTL: Duration = Duration::from_secs(10);
-    let mut shutdown_pending: Option<ProcessSignal> = None;
-    let mut shutdown_dispatch_at: Option<Instant> = None;
     let mut last_signal_at: Option<Instant> = None;
 
-    loop {
-        let event = tokio::select! {
-            biased;
-            Some(event) = event_rx.recv() => event,
-            Some(event) = output_rx.recv() => event,
-            _ = ticker.tick() => {
-                manager.poll_exits().await;
-                if let Some(signal) = shutdown_pending {
-                    if shutdown_dispatch_at
-                        .map(|when| Instant::now() >= when)
-                        .unwrap_or(false)
-                    {
-                        shutdown_in_progress = true;
-                        shutdown_started_at = Some(Instant::now());
-                        shutdown_pending = None;
-                        shutdown_dispatch_at = None;
-                        manager.begin_shutdown_all(signal).await;
-                    }
+    let event_loop = AssertUnwindSafe(async {
+        loop {
+            let event = if let Some(event) = manager.next_notice() {
+                event
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(event) = event_rx.recv() => event,
+                    _ = ticker.tick() => Event::Tick,
+                    Some(event) = output_rx.recv() => event,
                 }
-                if shutdown_in_progress
-                    && output_state.all_exited()
-                    && shutdown_started_at
-                        .map(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY)
-                        .unwrap_or(false)
-                {
-                    app.should_quit = true;
-                }
-                continue;
-            }
-        };
+            };
+            let shutdown_in_progress = manager.is_shutting_down();
 
-        match event {
-            Event::ProcessStarting { id } => {
-                app.on_process_starting(id);
-                let name = app
-                    .processes
-                    .get(id)
-                    .map(|p| p.spec.name.as_str())
-                    .unwrap_or("process");
-                app.set_status_message(format!("Starting {}", name));
-                if let Some(spec) = app.processes.get(id).map(|p| &p.spec) {
-                    let cmd = format_command(spec);
+            if matches!(event, Event::ProcessExited { .. } | Event::ProcessFailed { .. }) {
+                // All output for this run was enqueued before its exit notice.
+                for _ in 0..output_rx.len() {
+                    if let Ok(Event::ProcessOutput { id, line, stream }) = output_rx.try_recv() {
+                        receive_process_output(id, line, stream, &mut app, &settings, &mut output_state);
+                    }
+                }
+            }
+
+            match event {
+                Event::Tick => {
+                    manager.poll();
+                    if !manager.has_notices() {
+                        if manager.is_shutting_down() {
+                            let grace_elapsed = settings.no_ui || !shutdown_with_active_processes
+                                || shutdown_started_at.is_some_and(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY);
+                            if manager.is_stopped() && grace_elapsed {
+                                break;
+                            }
+                        } else if manager.is_idle() {
+                            result = completion_result(&settings, &output_state, &manager);
+                            if settings.no_ui {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                Event::ProcessStarting { id } => {
+                    app.on_process_starting(id);
+                    let name = app
+                        .processes
+                        .get(id)
+                        .map(|p| p.spec.name.as_str())
+                        .unwrap_or("process");
+                    app.set_status_message(format!("Starting {}", name));
+                    if let Some(spec) = app.processes.get(id).map(|p| &p.spec) {
+                        let cmd = format_command(spec);
+                        emit_tool_message(
+                            id,
+                            format!("starting: {}", cmd),
+                            &mut app,
+                            &settings,
+                            &mut output_state,
+                        );
+                    }
+                }
+                Event::ProcessStarted { id, pid } => app.on_process_started(id, pid),
+                Event::ProcessReady { id } => {
+                    app.on_process_ready(id);
+                    let name = app
+                        .processes
+                        .get(id)
+                        .map(|p| p.spec.name.as_str())
+                        .unwrap_or("process");
+                    app.set_status_message(format!("{} ready", name));
                     emit_tool_message(
                         id,
-                        format!("starting: {}", cmd),
+                        "ready".to_string(),
                         &mut app,
                         &settings,
                         &mut output_state,
                     );
                 }
-            }
-            Event::ProcessStarted { id, pid } => app.on_process_started(id, pid),
-            Event::ProcessReady { id } => {
-                app.on_process_ready(id);
-                let name = app
-                    .processes
-                    .get(id)
-                    .map(|p| p.spec.name.as_str())
-                    .unwrap_or("process");
-                app.set_status_message(format!("{} ready", name));
-                emit_tool_message(
-                    id,
-                    "ready".to_string(),
-                    &mut app,
-                    &settings,
-                    &mut output_state,
-                );
-                if let Err(e) = manager.mark_ready(id).await {
-                     app.on_process_failed(id, e.to_string());
-                }
-            }
-            Event::ProcessWaiting { id, deps } => {
-                let name = app
-                    .processes
-                    .get(id)
-                    .map(|p| p.spec.name.as_str())
-                    .unwrap_or("process");
-                let waiting_on = if deps.is_empty() {
-                    "dependencies".to_string()
-                } else {
-                    deps.join(", ")
-                };
-                app.set_status_message(format!("{} waiting for {}", name, waiting_on));
-                emit_tool_message(
-                    id,
-                    format!("waiting for {}", waiting_on),
-                    &mut app,
-                    &settings,
-                    &mut output_state,
-                );
-            }
-            Event::ProcessOutput { id, line, stream } => {
-                let line_for_output = line.clone();
-                app.on_process_output(id, line, stream);
-                if settings.no_ui {
-                    output_state.handle_event(
-                        &Event::ProcessOutput { id, line: line_for_output, stream },
-                        &app,
-                        &settings,
-                    );
-                } else {
-                    output_state.log_event(id, &line_for_output, &app, &settings);
-                }
-            }
-            Event::ProcessExited { id, code } => {
-                app.on_process_exited(id, code);
-                let name = app
-                    .processes
-                    .get(id)
-                    .map(|p| p.spec.name.as_str())
-                    .unwrap_or("process");
-                if !shutdown_in_progress {
-                    let signal_recent = last_signal_at
-                        .map(|at| at.elapsed() < MIN_SIGNAL_DISPLAY)
-                        .unwrap_or(false);
-                    if !signal_recent {
-                        let message = match code {
-                            Some(0) => format!("{} exited successfully", name),
-                            Some(code) => format!("{} exited with code {}", name, code),
-                            None => format!("{} exited", name),
-                        };
-                        app.set_status_message(message);
-                    }
-                }
-                let line = match code {
-                    Some(0) => "process ended successfully".to_string(),
-                    Some(code) => format!("process ended with code {}", code),
-                    None => "process ended".to_string(),
-                };
-                emit_tool_message(id, line, &mut app, &settings, &mut output_state);
-                let restart_info = if shutdown_in_progress {
-                    None
-                } else {
-                    handle_restart(
-                        id,
-                        code,
-                        &app,
-                        &settings,
-                        &mut restart_attempts,
-                        &event_tx,
-                    )
-                };
-                if let Some(info) = restart_info {
+                Event::ReadinessPassed { id, generation } => manager.mark_ready(id, generation),
+                Event::RestartIgnoringDependencies { id, deps } => {
                     emit_tool_message(
-                        id,
-                        format_restart_message(&info),
-                        &mut app,
-                        &settings,
-                        &mut output_state,
+                        id, format!("not waiting for {}", deps.join(", ")),
+                        &mut app, &settings, &mut output_state,
                     );
                 }
-                if shutdown_in_progress {
-                    output_state.handle_exit(id, code);
-                    let ready_to_exit = output_state.all_exited()
-                        && shutdown_started_at
-                            .map(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY)
-                            .unwrap_or(false);
-                    if ready_to_exit {
-                        app.should_quit = true;
-                    }
-                } else {
-                    handle_exit_policy(
-                        id,
-                        code,
-                        &mut app,
-                        &settings,
-                        &mut output_state,
-                        &mut manager,
-                        &mut result,
-                    )
-                    .await;
-                }
-            }
-            Event::ProcessFailed { id, error } => {
-                let error_message = error.clone();
-                app.on_process_failed(id, error);
-                let name = app
-                    .processes
-                    .get(id)
-                    .map(|p| p.spec.name.as_str())
-                    .unwrap_or("process");
-                if !shutdown_in_progress {
-                    let signal_recent = last_signal_at
-                        .map(|at| at.elapsed() < MIN_SIGNAL_DISPLAY)
-                        .unwrap_or(false);
-                    if !signal_recent {
-                        let message = format!("{} failed: {}", name, error_message);
-                        app.set_status_message(message);
-                    }
-                }
-                emit_tool_message(
-                    id,
-                    format!("process failed: {}", error_message),
-                    &mut app,
-                    &settings,
-                    &mut output_state,
-                );
-                let restart_info = if shutdown_in_progress {
-                    None
-                } else {
-                    handle_restart(
-                        id,
-                        Some(1),
-                        &app,
-                        &settings,
-                        &mut restart_attempts,
-                        &event_tx,
-                    )
-                };
-                if let Some(info) = restart_info {
+                Event::DependenciesRecovered { id } => {
                     emit_tool_message(
-                        id,
-                        format_restart_message(&info),
-                        &mut app,
-                        &settings,
-                        &mut output_state,
+                        id, "dependencies recovered; restarting".to_string(),
+                        &mut app, &settings, &mut output_state,
                     );
                 }
-                if shutdown_in_progress {
-                    output_state.handle_exit(id, Some(1));
-                    let ready_to_exit = output_state.all_exited()
-                        && shutdown_started_at
-                            .map(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY)
-                            .unwrap_or(false);
-                    if ready_to_exit {
-                        app.should_quit = true;
-                    }
-                } else {
-                    handle_exit_policy(
-                        id,
-                        Some(1),
-                        &mut app,
-                        &settings,
-                        &mut output_state,
-                        &mut manager,
-                        &mut result,
-                    )
-                    .await;
-                }
-            }
-            Event::ProcessSignal { id, signal } => {
-                let name = app
-                    .processes
-                    .get(id)
-                    .map(|p| p.spec.name.as_str())
-                    .unwrap_or("process");
-                let label = signal.label();
-                if shutdown_in_progress || shutdown_pending.is_some() {
-                    app.set_status_warning_persistent(format!(
-                        "shutting down — sent {} to {}",
-                        label, name
-                    ));
-                } else {
-                    last_signal_at = Some(Instant::now());
-                    app.set_status_warning_for(
-                        format!("sent {} to {}", label, name),
-                        MIN_SIGNAL_DISPLAY,
-                    );
-                }
-                emit_tool_message(
-                    id,
-                    format!("sent {}", label),
-                    &mut app,
-                    &settings,
-                    &mut output_state,
-                );
-            }
-            Event::Restart { id } => {
-                if let Err(err) = manager.restart_process(id).await {
-                    app.on_process_failed(id, err.to_string());
-                }
-            }
-            Event::UpdateAvailable { current, latest } => {
-                let message = format!(
-                    "update available: {} -> {} (see GitHub Releases)",
-                    current, latest
-                );
-                if settings.no_ui {
-                    let line = format_tool_message(&message, settings.use_symbols);
-                    eprintln!("{}", line);
-                } else {
-                    app.set_status_warning_for(message, UPDATE_HINT_TTL);
-                }
-            }
-            Event::Shutdown { signal } => {
-                if !shutdown_in_progress {
-                    let label = signal.label();
-                    app.should_quit = false;
-                    app.set_status_warning_persistent(format!(
-                        "received {}, shutting down",
-                        label
-                    ));
-                    shutdown_pending = Some(signal);
-                    shutdown_dispatch_at = if settings.no_ui {
-                        Some(Instant::now())
+                Event::ProcessWaiting { id, deps } => {
+                    let name = app
+                        .processes
+                        .get(id)
+                        .map(|p| p.spec.name.as_str())
+                        .unwrap_or("process");
+                    let waiting_on = if deps.is_empty() {
+                        "dependencies".to_string()
                     } else {
-                        None
+                        deps.join(", ")
                     };
+                    app.set_status_message(format!("{} waiting for {}", name, waiting_on));
+                    emit_tool_message(
+                        id,
+                        format!("waiting for {}", waiting_on),
+                        &mut app,
+                        &settings,
+                        &mut output_state,
+                    );
+                }
+                Event::ProcessOutput { id, line, stream } => {
+                    receive_process_output(id, line, stream, &mut app, &settings, &mut output_state);
+                }
+                Event::ProcessExited {
+                    id,
+                    code,
+                    requested,
+                } => {
+                    app.on_process_exited(id, code);
+                    let name = app
+                        .processes
+                        .get(id)
+                        .map(|p| p.spec.name.as_str())
+                        .unwrap_or("process");
+                    if !shutdown_in_progress {
+                        let signal_recent = last_signal_at
+                            .map(|at| at.elapsed() < MIN_SIGNAL_DISPLAY)
+                            .unwrap_or(false);
+                        if !signal_recent {
+                            let message = match code {
+                                Some(0) => format!("{} exited successfully", name),
+                                Some(code) => format!("{} exited with code {}", name, code),
+                                None => format!("{} exited", name),
+                            };
+                            app.set_status_message(message);
+                        }
+                    }
+                    let line = match code {
+                        Some(0) => "process ended successfully".to_string(),
+                        Some(code) => format!("process ended with code {}", code),
+                        None => "process ended".to_string(),
+                    };
+                    emit_tool_message(id, line, &mut app, &settings, &mut output_state);
+                    output_state.handle_exit(id, if requested { Some(0) } else { code });
+                    if !shutdown_in_progress && !requested {
+                        if let Some(error) = after_process_exit(
+                            id,
+                            code,
+                            &mut app,
+                            &settings,
+                            &mut output_state,
+                            &mut manager,
+                            &mut restart_attempts,
+                        ) {
+                            result = Err(error);
+                        }
+                    }
+                    output_state.flush_group(id);
+                }
+                Event::ReadinessPortProbed { id, probe, busy } => {
+                    manager.port_probe_completed(id, probe, busy);
+                }
+                Event::HealthResult { id, generation, result } => {
+                    manager.health_result(id, generation, result);
+                }
+                Event::ProcessDiagnostic { id, message } => {
+                    emit_tool_message(id, message, &mut app, &settings, &mut output_state);
+                }
+                Event::ProcessUnhealthy { id, reason } => {
+                    emit_tool_message(id, reason, &mut app, &settings, &mut output_state);
+                    if !shutdown_in_progress {
+                        if settings.kill_others || settings.kill_others_on_fail {
+                            result = Err(anyhow!("{} failed", app.processes[id].spec.name));
+                            manager.begin_shutdown(ProcessSignal::SigInt);
+                        } else {
+                            manager.stop_failed(id);
+                        }
+                    }
+                }
+                Event::ProcessFailed { id, error } => {
+                    let error_message = error.clone();
+                    if settings.no_ui && (settings.raw || settings.output_mode != OutputMode::Combined) {
+                        eprintln!("{}: {error_message}", app.processes[id].spec.name);
+                    }
+                    app.on_process_failed(id, error);
+                    let name = app
+                        .processes
+                        .get(id)
+                        .map(|p| p.spec.name.as_str())
+                        .unwrap_or("process");
+                    if !shutdown_in_progress {
+                        let signal_recent = last_signal_at
+                            .map(|at| at.elapsed() < MIN_SIGNAL_DISPLAY)
+                            .unwrap_or(false);
+                        if !signal_recent {
+                            let message = format!("{} failed: {}", name, error_message);
+                            app.set_status_message(message);
+                        }
+                    }
+                    emit_tool_message(
+                        id,
+                        format!("process failed: {}", error_message),
+                        &mut app,
+                        &settings,
+                        &mut output_state,
+                    );
+                    output_state.handle_exit(id, Some(1));
+                    if !shutdown_in_progress {
+                        if let Some(error) = after_process_exit(
+                            id,
+                            Some(1),
+                            &mut app,
+                            &settings,
+                            &mut output_state,
+                            &mut manager,
+                            &mut restart_attempts,
+                        ) {
+                            result = Err(error);
+                        }
+                    }
+                    output_state.flush_group(id);
+                }
+                Event::ProcessSignal { id, signal } => {
+                    let name = app
+                        .processes
+                        .get(id)
+                        .map(|p| p.spec.name.as_str())
+                        .unwrap_or("process");
+                    let label = signal.label();
+                    if shutdown_in_progress {
+                        app.set_status_warning_persistent(format!(
+                            "shutting down — sent {} to {}",
+                            label, name
+                        ));
+                    } else {
+                        last_signal_at = Some(Instant::now());
+                        app.set_status_warning_for(
+                            format!("sent {} to {}", label, name),
+                            MIN_SIGNAL_DISPLAY,
+                        );
+                    }
+                    emit_tool_message(
+                        id,
+                        format!("sent {}", label),
+                        &mut app,
+                        &settings,
+                        &mut output_state,
+                    );
+                }
+                Event::Restart { id } => {
+                    if manager.restart_if_started(id) {
+                        restart_attempts.remove(&id);
+                    }
+                }
+                Event::UpdateAvailable { current, latest } => {
+                    let message = format!(
+                        "update available: {} -> {} (see GitHub Releases)",
+                        current, latest
+                    );
+                    if settings.no_ui {
+                        let line = format_tool_message(&message, settings.use_symbols);
+                        eprintln!("{}", line);
+                    } else {
+                        app.set_status_warning_for(message, UPDATE_HINT_TTL);
+                    }
+                }
+                Event::Shutdown { signal, received } => {
+                    if received == "SIGHUP" {
+                        drop(terminal.take());
+                        shutdown_with_active_processes = false;
+                    }
+                    if shutdown_in_progress {
+                        force_shutdown_if_due(shutdown_started_at, &mut manager, &mut app);
+                    } else {
+                        app.set_status_warning_persistent(format!(
+                            "received {received}, shutting down"
+                        ));
+                        manager.begin_shutdown(signal);
+                    }
+                }
+                Event::Stdin(bytes) => {
+                    manager.send_input_bytes_to_all(&bytes).await;
+                }
+                Event::Key(key) => {
+                    if key.kind != KeyEventKind::Release {
+                        let ctrl_c = key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL);
+                        let quit = key.code == KeyCode::Char('q') && key.modifiers.is_empty();
+                        if shutdown_in_progress && (ctrl_c || quit) {
+                            force_shutdown_if_due(shutdown_started_at, &mut manager, &mut app);
+                        } else {
+                            let action = app.handle_key(key);
+                            handle_app_action(
+                                action,
+                                &mut app,
+                                &mut manager,
+                                &mut restart_attempts,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    let action = app.handle_mouse(mouse);
+                    handle_app_action(action, &mut app, &mut manager, &mut restart_attempts).await;
+                }
+                Event::Resize { width, height } => {
+                    let _ = (width, height);
+                    if let Some(term) = terminal.as_mut() {
+                        let _ = term.autoresize();
+                    }
                 }
             }
-            Event::Stdin(bytes) => {
-                if let Err(err) = manager.send_input_bytes_to_all(&bytes).await {
-                    app.set_status_message(format!("Input failed: {}", err));
-                }
-            }
-            Event::Key(key) => {
-                let action = app.handle_key(key);
-                handle_app_action(
-                    action,
-                    &mut app,
-                    &mut manager,
-                    &mut restart_attempts,
-                    &event_tx,
-                )
-                .await;
-            }
-            Event::Mouse(mouse) => {
-                let action = app.handle_mouse(mouse);
-                handle_app_action(
-                    action,
-                    &mut app,
-                    &mut manager,
-                    &mut restart_attempts,
-                    &event_tx,
-                )
-                .await;
-            }
-            Event::Resize { width, height } => {
-                let _ = (width, height);
-                if let Some(term) = terminal.as_mut() {
-                    let _ = term.autoresize();
-                }
-            }
-        }
 
-        if let Some(term) = terminal.as_mut() {
-            if last_draw.elapsed() >= draw_interval {
-                if let Err(err) = tui::draw(&mut app, term) {
-                    result = Err(err.into());
-                    break;
+            if let Some(term) = terminal.as_mut() {
+                if last_draw.elapsed() >= draw_interval {
+                    if let Err(err) = tui::draw(&mut app, term) {
+                        result = Err(err.into());
+                        break;
+                    }
+                    last_draw = Instant::now();
                 }
-                last_draw = Instant::now();
+            }
+            if manager.is_shutting_down() && shutdown_started_at.is_none() {
+                shutdown_started_at = Some(Instant::now());
+                shutdown_with_active_processes = terminal.is_some() && !manager.is_stopped();
             }
         }
-        if shutdown_pending.is_some() && shutdown_dispatch_at.is_none() && !settings.no_ui {
-            shutdown_dispatch_at = Some(Instant::now() + Duration::from_millis(100));
-        }
-
-        if app.should_quit {
-            break;
-        }
+    })
+    .catch_unwind()
+    .await;
+    if event_loop.is_err() {
+        drop(terminal.take());
     }
 
+    output_rx.close();
+    event_rx.close();
     manager.shutdown_all().await;
-    if let Some(term) = terminal {
-        tui::restore_terminal(term)?;
+    while let Ok(Event::ProcessOutput { id, line, stream }) = output_rx.try_recv() {
+        receive_process_output(id, line, stream, &mut app, &settings, &mut output_state);
+    }
+    if settings.no_ui {
+        for id in 0..app.processes.len() {
+            output_state.flush_group(id);
+        }
+    }
+    if let Some(mut terminal) = terminal {
+        terminal.restore()?;
+    }
+    if let Err(panic) = event_loop {
+        std::panic::resume_unwind(panic);
     }
     result
 }
 
+// Clap parses global options before the first inline process. Preserve the explicit
+// delimiter form while also accepting the documented syntax without it.
+fn inline_cli_args(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if let Some(position) = args.iter().position(|arg| arg == "--name" || arg == "--") {
+        if args[position] == "--name" {
+            args.insert(position, "--".into());
+        }
+    }
+    args
+}
+
 fn spawn_input_listener(tx: mpsc::Sender<Event>) {
-    std::thread::spawn(move || loop {
-        if crossterm::event::poll(Duration::from_millis(100)).unwrap_or(false) {
-            match crossterm::event::read() {
-                Ok(crossterm::event::Event::Key(key)) => {
-                    let _ = tx.blocking_send(Event::Key(key));
+    std::thread::spawn(move || {
+        while !tx.is_closed() {
+            if crossterm::event::poll(Duration::from_millis(100)).unwrap_or(false) {
+                match crossterm::event::read() {
+                    Ok(crossterm::event::Event::Key(key)) => {
+                        let _ = tx.blocking_send(Event::Key(key));
+                    }
+                    Ok(crossterm::event::Event::Mouse(mouse)) => {
+                        let _ = tx.blocking_send(Event::Mouse(mouse));
+                    }
+                    Ok(crossterm::event::Event::Resize(width, height)) => {
+                        let _ = tx.blocking_send(Event::Resize { width, height });
+                    }
+                    _ => {}
                 }
-                Ok(crossterm::event::Event::Mouse(mouse)) => {
-                    let _ = tx.blocking_send(Event::Mouse(mouse));
-                }
-                Ok(crossterm::event::Event::Resize(width, height)) => {
-                    let _ = tx.blocking_send(Event::Resize { width, height });
-                }
-                _ => {}
             }
         }
     });
 }
 
-fn spawn_signal_listener(tx: mpsc::Sender<Event>) {
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = match signal(SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(_) => return,
-            };
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    let _ = tx.send(Event::Shutdown { signal: ProcessSignal::SigInt }).await;
-                }
-                _ = sigterm.recv() => {
-                    let _ = tx.send(Event::Shutdown { signal: ProcessSignal::SigTerm }).await;
+fn force_shutdown_if_due(started: Option<Instant>, manager: &mut Supervisor, app: &mut App) {
+    if started.is_some_and(|start| start.elapsed() >= Duration::from_secs(1))
+        && manager.force_shutdown()
+    {
+        app.set_status_warning_persistent("force-stopping remaining processes");
+    }
+}
+
+fn spawn_signal_listener(tx: mpsc::Sender<Event>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = if hangup_is_ignored()? {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
+        tokio::spawn(async move {
+            loop {
+                let (signal, received) = tokio::select! {
+                    _ = sigint.recv() => (ProcessSignal::SigInt, "SIGINT"),
+                    _ = sigterm.recv() => (ProcessSignal::SigTerm, "SIGTERM"),
+                    _ = async {
+                        match sighup.as_mut() {
+                            Some(signal) => signal.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => (ProcessSignal::SigTerm, "SIGHUP"),
+                };
+                if tx.send(Event::Shutdown { signal, received }).await.is_err() {
+                    break;
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = tx
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if tx
                 .send(Event::Shutdown {
                     signal: ProcessSignal::SigInt,
+                    received: "Ctrl+C",
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
     });
+    Ok(())
+}
+
+#[cfg(unix)]
+fn hangup_is_ignored() -> std::io::Result<bool> {
+    let mut previous = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // Query the inherited disposition without replacing it, as nohup sets SIG_IGN.
+    if unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), previous.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { previous.assume_init() }.sa_sigaction == libc::SIG_IGN)
 }
 
 fn spawn_update_check(tx: mpsc::Sender<Event>) {
@@ -674,17 +745,21 @@ fn backoff_delay(attempt: u32, settings: &RunSettings) -> Duration {
     Duration::from_secs(delay.min(30))
 }
 
-fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings)> {
+fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings, Vec<config::ConfigWarning>)> {
     let mut specs = Vec::new();
     let mut config_max_lines = None;
     let mut config_meta = ConfigMeta::default();
+    let mut warnings = Vec::new();
+    let mut config_directory = None;
     if !cli.no_config {
         let config_path = cli
             .config
             .clone()
             .or_else(|| default_config_path().filter(|path| path.exists()));
         if let Some(path) = config_path {
-            let config = config::load_config(&path)?;
+            let (config, diagnostics) = config::load_config(&path)?;
+            config_directory = path.parent().map(Path::to_path_buf);
+            warnings = diagnostics;
             config_max_lines = config.max_lines;
             config_meta = ConfigMeta::from_config(&config);
             for process in config.processes {
@@ -698,7 +773,7 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings)> {
             let cli_specs = parse_named_commands(cli)?;
             specs.extend(cli_specs);
         } else {
-            let cli_specs = parse_cli_processes(&cli.args, cli.restart_on_fail)?;
+            let cli_specs = parse_cli_processes(&cli.args, cli.restart_on_fail, cli.fail_on_zero, cli.restart_ignores_deps)?;
             specs.extend(cli_specs);
         }
     }
@@ -714,8 +789,9 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings)> {
     });
 
     ensure_unique_names(&specs)?;
-    let settings = RunSettings::from_cli(cli, config_meta, config_max_lines);
-    Ok((specs, settings))
+    let mut settings = RunSettings::from_cli(cli, config_meta, config_max_lines);
+    settings.watch_directory = config_directory;
+    Ok((specs, settings, warnings))
 }
 
 fn default_config_path() -> Option<PathBuf> {
@@ -742,19 +818,29 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
         color: config.color,
         env: config.env.unwrap_or_default(),
         restart_on_fail: config.restart_on_fail.unwrap_or(false),
+        fail_on_zero: config.fail_on_zero.unwrap_or(false),
+        restart_ignores_deps: config.restart_ignores_deps.unwrap_or(false),
+        restart_with_deps: config.restart_with_deps.unwrap_or(false),
         follow: config.follow.unwrap_or(true),
         pre_cmd: config.pre_cmd,
         watch_paths: config.watch.unwrap_or_default(),
         watch_ignore: config.watch_ignore.unwrap_or_default(),
-        watch_ignore_gitignore: config.watch_ignore_gitignore.unwrap_or(false),
+        watch_ignore_gitignore: config.watch_ignore_gitignore.unwrap_or(true),
         watch_debounce_ms: config.watch_debounce_ms.unwrap_or(200),
         depends_on: config.depends_on.unwrap_or_default(),
         ready_check: config.ready_check,
+        ready_timeout_ms: config.ready_timeout_ms.unwrap_or(config::DEFAULT_READY_TIMEOUT_MS),
+        health: config.health_check.map(|check| config::HealthSettings {
+            check,
+            interval_ms: config.health_interval_ms.unwrap_or(10_000),
+            timeout_ms: config.health_timeout_ms.unwrap_or(5_000),
+            retries: config.health_retries.unwrap_or(3),
+        }),
         tags: config.tags.unwrap_or_default(),
     })
 }
 
-fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<ProcessSpec>> {
+fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: bool, restart_ignores_deps: bool) -> Result<Vec<ProcessSpec>> {
     let mut specs = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
@@ -773,9 +859,11 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
         let mut follow = true;
         let mut watch_paths = Vec::new();
         let mut watch_ignore = Vec::new();
-        let mut watch_ignore_gitignore = false;
+        let mut watch_ignore_gitignore = true;
         let mut watch_debounce_ms = 200;
         let mut restart_on_fail_local = restart_on_fail;
+        let mut fail_on_zero_local = fail_on_zero;
+        let mut restart_ignores_deps_local = restart_ignores_deps;
         let mut pre_cmd = None;
         while idx < args.len() && args[idx] != "--" {
             match args[idx].as_str() {
@@ -815,6 +903,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
                 "--no-restart-on-fail" => {
                     restart_on_fail_local = false;
                 }
+                "--fail-on-zero" => fail_on_zero_local = true,
+                "--restart-ignores-deps" => restart_ignores_deps_local = true,
                 "--pre" => {
                     idx += 1;
                     pre_cmd = Some(
@@ -839,9 +929,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
                             .clone(),
                     );
                 }
-                "--watch-ignore-gitignore" => {
-                    watch_ignore_gitignore = true;
-                }
+                "--watch-ignore-gitignore" => watch_ignore_gitignore = true,
+                "--no-watch-ignore-gitignore" => watch_ignore_gitignore = false,
                 "--watch-debounce-ms" => {
                     idx += 1;
                     let value = args
@@ -880,6 +969,9 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
             color,
             env,
             restart_on_fail: restart_on_fail_local,
+            fail_on_zero: fail_on_zero_local,
+            restart_ignores_deps: restart_ignores_deps_local,
+            restart_with_deps: false,
             follow,
             pre_cmd,
             watch_paths,
@@ -888,6 +980,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
             watch_debounce_ms,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         });
     }
@@ -944,6 +1038,7 @@ struct ConfigMeta {
     shutdown_sigterm_ms: Option<u64>,
     handle_input: Option<bool>,
     log_file: Option<String>,
+    watch_ignore: Vec<String>,
 }
 
 impl ConfigMeta {
@@ -971,6 +1066,7 @@ impl ConfigMeta {
             shutdown_sigterm_ms: config.shutdown_sigterm_ms,
             handle_input: config.handle_input,
             log_file: config.log_file.clone(),
+            watch_ignore: config.watch_ignore.clone().unwrap_or_default(),
         }
     }
 }
@@ -997,6 +1093,8 @@ struct RunSettings {
     shutdown_sigterm_ms: u64,
     input_enabled: bool,
     log_file: Option<String>,
+    watch_directory: Option<PathBuf>,
+    watch_ignore: Vec<String>,
 }
 
 impl RunSettings {
@@ -1062,6 +1160,8 @@ impl RunSettings {
             shutdown_sigterm_ms,
             input_enabled,
             log_file,
+            watch_directory: None,
+            watch_ignore: meta.watch_ignore,
         }
     }
 }
@@ -1156,14 +1256,19 @@ fn parse_named_commands(cli: &Cli) -> Result<Vec<ProcessSpec>> {
             color,
             env: env_maps[idx].clone(),
             restart_on_fail: cli.restart_on_fail,
+            fail_on_zero: cli.fail_on_zero,
+            restart_ignores_deps: cli.restart_ignores_deps,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: pre_cmds.get(idx).cloned().unwrap_or(None),
             watch_paths: Vec::new(),
             watch_ignore: Vec::new(),
-            watch_ignore_gitignore: false,
+            watch_ignore_gitignore: true,
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         });
     }
@@ -1189,6 +1294,24 @@ fn parse_aligned_list(values: &[String], len: usize, label: &str) -> Result<Vec<
     Ok(values.iter().cloned().map(Some).collect())
 }
 
+#[derive(Default)]
+struct GroupedOutput {
+    lines: VecDeque<String>,
+    dropped: u64,
+}
+
+impl GroupedOutput {
+    fn push(&mut self, line: String, limit: usize) {
+        if self.lines.len() == limit {
+            self.lines.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        if limit != 0 {
+            self.lines.push_back(line);
+        }
+    }
+}
+
 struct OutputState {
     // Formatting/output state for non-TUI mode.
     output_mode: OutputMode,
@@ -1198,8 +1321,9 @@ struct OutputState {
     prefix_colors: bool,
     timestamp: bool,
     start: std::time::Instant,
-    grouped: Vec<Vec<String>>,
-    logs: Vec<Option<std::io::BufWriter<std::fs::File>>>,
+    grouped: Vec<GroupedOutput>,
+    max_lines: usize,
+    logs: Vec<Option<std::fs::File>>,
     names: Vec<String>,
     exit_codes: Vec<Option<i32>>,
     exited: Vec<bool>,
@@ -1208,7 +1332,7 @@ struct OutputState {
 
 impl OutputState {
     fn new(processes: &[ProcessState], settings: &RunSettings) -> Self {
-        let grouped = vec![Vec::new(); processes.len()];
+        let grouped = processes.iter().map(|_| GroupedOutput::default()).collect();
         let logs = init_log_writers(processes, settings.log_file.as_deref());
         let names = processes
             .iter()
@@ -1223,6 +1347,7 @@ impl OutputState {
             timestamp: settings.timestamp,
             start: std::time::Instant::now(),
             grouped,
+            max_lines: settings.max_lines,
             logs,
             names,
             exit_codes: vec![None; processes.len()],
@@ -1237,7 +1362,7 @@ impl OutputState {
             let output = self.format_line(*id, line, app, settings);
             self.write_line(*id, &output);
             if self.output_mode == OutputMode::Grouped {
-                self.grouped[*id].push(output);
+                self.grouped[*id].push(output, self.max_lines);
             } else if self.output_mode != OutputMode::Raw {
                 println!("{}", output);
             } else {
@@ -1258,26 +1383,29 @@ impl OutputState {
         self.exit_codes[id] = code;
         self.exited[id] = true;
         self.last_exit = Some((id, code));
-        if self.output_mode == OutputMode::Grouped {
-            if let Some(process) = self.grouped.get(id) {
-                if !process.is_empty() {
-                    let name = self.names.get(id).map(String::as_str).unwrap_or("process");
-                    let header = format!("== {} ==", name);
-                    println!("{}", header);
-                    for line in process {
-                        println!("{}", line);
-                    }
-                }
-            }
+    }
+
+    fn flush_group(&mut self, id: usize) {
+        let group = &mut self.grouped[id];
+        if group.dropped == 0 && group.lines.is_empty() {
+            return;
+        }
+
+        println!("== {} ==", self.names[id]);
+        let dropped = std::mem::take(&mut group.dropped);
+        if dropped > 0 {
+            println!("[piperack] dropped {dropped} older lines (max_lines)");
+        }
+        for line in group.lines.drain(..) {
+            println!("{line}");
         }
     }
 
-    fn all_exited(&self) -> bool {
-        self.exited.iter().all(|v| *v)
-    }
-
     fn any_failed(&self) -> bool {
-        self.exit_codes.iter().any(|code| code.unwrap_or(1) != 0)
+        self.exit_codes
+            .iter()
+            .zip(&self.exited)
+            .any(|(code, exited)| *exited && *code != Some(0))
     }
 
     fn format_line(&self, id: usize, line: &str, app: &App, settings: &RunSettings) -> String {
@@ -1290,7 +1418,7 @@ impl OutputState {
             .map(|p| p.spec.name.as_str())
             .unwrap_or("process");
         let color = app.processes.get(id).and_then(|p| p.spec.color.as_deref());
-        let cleaned = strip_existing_prefix(name, line);
+        let cleaned = strip_process_prefix(name, line);
         let mut prefix = self.format_prefix(name, id, settings);
         if self.prefix_colors {
             prefix = apply_color(&prefix, color);
@@ -1327,7 +1455,10 @@ impl OutputState {
 
     fn write_line(&mut self, id: usize, line: &str) {
         if let Some(Some(writer)) = self.logs.get_mut(id) {
-            let _ = writeln!(writer, "{}", line);
+            if let Err(error) = writeln!(writer, "{line}") {
+                eprintln!("could not write log file for {}: {error}", self.names[id]);
+                self.logs[id] = None;
+            }
         }
     }
 }
@@ -1335,7 +1466,7 @@ impl OutputState {
 fn init_log_writers(
     processes: &[ProcessState],
     template: Option<&str>,
-) -> Vec<Option<std::io::BufWriter<std::fs::File>>> {
+) -> Vec<Option<std::fs::File>> {
     // Create per-process log writers from a template, if provided.
     let mut writers = Vec::new();
     for (idx, process) in processes.iter().enumerate() {
@@ -1345,9 +1476,13 @@ fn init_log_writers(
             if let Some(parent) = std::path::Path::new(&path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::File::create(path)
-                .ok()
-                .map(std::io::BufWriter::new)
+            match std::fs::File::create(&path) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    eprintln!("could not open log file {path:?}: {error}");
+                    None
+                }
+            }
         });
         writers.push(writer);
     }
@@ -1371,12 +1506,10 @@ fn render_template(template: &str, name: &str, index: usize, time: &str) -> Stri
 
 fn apply_prefix_length(prefix: String, length: Option<usize>) -> String {
     let Some(length) = length else { return prefix };
-    let mut out = prefix;
-    if out.len() > length {
-        out.truncate(length);
-    } else if out.len() < length {
-        out.push_str(&" ".repeat(length - out.len()));
-    }
+    let fitted = display::fit(&prefix, length);
+    let padding = length.saturating_sub(display::width(fitted));
+    let mut out = fitted.to_string();
+    out.extend(std::iter::repeat_n(' ', padding));
     out
 }
 
@@ -1399,27 +1532,27 @@ fn apply_color(prefix: &str, color: Option<&str>) -> String {
     }
 }
 
-fn strip_existing_prefix(name: &str, text: &str) -> String {
-    let candidates = [
-        format!("[{}] ", name),
-        format!("[{}]", name),
-        format!("{} \u{203a} ", name),
-        format!("{}: ", name),
-        format!("{} - ", name),
-    ];
-    for candidate in candidates {
-        if let Some(rest) = text.strip_prefix(&candidate) {
-            return rest.trim_start().to_string();
-        }
-    }
-    text.to_string()
-}
-
 fn format_command(spec: &ProcessSpec) -> String {
     let mut parts = Vec::with_capacity(1 + spec.args.len());
     parts.push(spec.cmd.clone());
     parts.extend(spec.args.clone());
     shell_words::join(parts)
+}
+
+fn receive_process_output(
+    id: usize,
+    line: String,
+    stream: StreamKind,
+    app: &mut App,
+    settings: &RunSettings,
+    output_state: &mut OutputState,
+) {
+    if settings.no_ui {
+        output_state.handle_event(&Event::ProcessOutput { id, line, stream }, app, settings);
+    } else {
+        output_state.log_event(id, &line, app, settings);
+        app.on_process_output(id, line, stream);
+    }
 }
 
 fn emit_tool_message(
@@ -1433,20 +1566,7 @@ fn emit_tool_message(
         return;
     }
     let message = format_tool_message(&text, settings.use_symbols);
-    app.on_process_output(id, message.clone(), StreamKind::Stdout);
-    if settings.no_ui {
-        output_state.handle_event(
-            &Event::ProcessOutput {
-                id,
-                line: message,
-                stream: StreamKind::Stdout,
-            },
-            app,
-            settings,
-        );
-    } else {
-        output_state.log_event(id, &message, app, settings);
-    }
+    receive_process_output(id, message, StreamKind::Stdout, app, settings, output_state);
 }
 
 struct RestartInfo {
@@ -1501,7 +1621,7 @@ fn handle_restart(
     app: &App,
     settings: &RunSettings,
     restart_attempts: &mut HashMap<usize, u32>,
-    event_tx: &mpsc::Sender<Event>,
+    manager: &mut Supervisor,
 ) -> Option<RestartInfo> {
     // Restart only on failure when enabled, with optional retry cap + delay.
     let should_restart = app
@@ -1520,11 +1640,7 @@ fn handle_restart(
             .unwrap_or(true)
         {
             let backoff = backoff_delay(*attempt, settings);
-            let tx = event_tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(backoff).await;
-                let _ = tx.send(Event::Restart { id }).await;
-            });
+            manager.retry_after(id, backoff);
             return Some(RestartInfo {
                 attempt: *attempt,
                 max: settings.restart_tries,
@@ -1537,92 +1653,65 @@ fn handle_restart(
     None
 }
 
-async fn handle_exit_policy(
+fn after_process_exit(
     id: usize,
     code: Option<i32>,
     app: &mut App,
     settings: &RunSettings,
     output_state: &mut OutputState,
-    manager: &mut ProcessManager,
-    result: &mut Result<()>,
-) {
-    // Apply success/kill policies after a process exits.
-    output_state.handle_exit(id, code);
-
-    if settings.kill_others || (settings.kill_others_on_fail && code.unwrap_or(1) != 0) {
-        manager.shutdown_all().await;
-        app.should_quit = true;
-        return;
+    manager: &mut Supervisor,
+    restart_attempts: &mut HashMap<usize, u32>,
+) -> Option<anyhow::Error> {
+    let success = code == Some(0);
+    if settings.kill_others
+        || (settings.kill_others_on_fail && !success)
+        || (matches!(settings.success, SuccessPolicy::First) && success)
+    {
+        manager.begin_shutdown(ProcessSignal::SigInt);
+        if (settings.kill_others || settings.kill_others_on_fail) && !success {
+            return Some(anyhow!("{} failed", app.processes[id].spec.name));
+        }
+    } else if let Some(info) = handle_restart(id, code, app, settings, restart_attempts, manager) {
+        emit_tool_message(
+            id,
+            format_restart_message(&info),
+            app,
+            settings,
+            output_state,
+        );
     }
+    None
+}
 
+fn completion_result(
+    settings: &RunSettings,
+    output: &OutputState,
+    manager: &Supervisor,
+) -> Result<()> {
+    if let Some(name) = manager.blocked_process() {
+        bail!("{name} could not start because its dependencies did not become ready");
+    }
     match settings.success {
-        SuccessPolicy::First => {
-            if code.unwrap_or(1) == 0 {
-                manager.shutdown_all().await;
-                app.should_quit = true;
-            }
+        SuccessPolicy::Last if output.last_exit.is_some_and(|(_, code)| code != Some(0)) => {
+            bail!("last process failed");
         }
-        SuccessPolicy::Last => {
-            if output_state.all_exited() {
-                if let Some((_, last)) = output_state.last_exit {
-                    if last.unwrap_or(1) != 0 {
-                        *result = Err(anyhow!("last process failed"));
-                    }
-                }
-                if settings.no_ui {
-                    app.should_quit = true;
-                }
-            }
-        }
-        SuccessPolicy::All => {
-            if output_state.all_exited() {
-                if output_state.any_failed() {
-                    *result = Err(anyhow!("one or more processes failed"));
-                }
-                if settings.no_ui {
-                    app.should_quit = true;
-                }
-            }
-        }
+        SuccessPolicy::All if output.any_failed() => bail!("one or more processes failed"),
+        _ => Ok(()),
     }
 }
 
 async fn handle_app_action(
     action: AppAction,
     app: &mut App,
-    manager: &mut ProcessManager,
+    manager: &mut Supervisor,
     restart_attempts: &mut HashMap<usize, u32>,
-    event_tx: &mpsc::Sender<Event>,
 ) {
     match action {
-        AppAction::Quit => {
-            let all_stopped = app.processes.iter().all(|process| {
-                matches!(
-                    process.status,
-                    ProcessStatus::Idle | ProcessStatus::Exited { .. } | ProcessStatus::Failed { .. }
-                )
-            });
-            if all_stopped {
-                app.should_quit = true;
-            } else {
-                app.should_quit = false;
-                let _ = event_tx
-                    .send(Event::Shutdown {
-                        signal: ProcessSignal::SigInt,
-                    })
-                    .await;
-            }
-        }
-        AppAction::Kill(id) => {
-            manager
-                .begin_shutdown_process(id, ProcessSignal::SigInt)
-                .await;
-        }
+        AppAction::Quit => manager.begin_shutdown(ProcessSignal::SigInt),
+        AppAction::Kill(id) => manager.stop(id),
         AppAction::Restart(id) => {
             restart_attempts.remove(&id);
-            if let Err(err) = manager.restart_process(id).await {
-                app.on_process_failed(id, err.to_string());
-            }
+            manager.restart(&[id]);
         }
         AppAction::RestartGroup(tag) => {
             let ids: Vec<usize> = app
@@ -1633,12 +1722,10 @@ async fn handle_app_action(
                 .map(|(id, _)| id)
                 .collect();
 
-            for id in ids {
-                restart_attempts.remove(&id);
-                if let Err(err) = manager.restart_process(id).await {
-                    app.on_process_failed(id, err.to_string());
-                }
+            for id in &ids {
+                restart_attempts.remove(id);
             }
+            manager.restart(&ids);
         }
         AppAction::Export(id) => {
             if app.processes.get(id).is_some() {
@@ -1694,7 +1781,7 @@ mod tests {
             "pnpm".to_string(),
             "dev".to_string(),
         ];
-        let specs = parse_cli_processes(&args, false).unwrap();
+        let specs = parse_cli_processes(&args, false, false, false).unwrap();
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].name, "api");
         assert_eq!(specs[0].cmd, "cargo");
@@ -1757,6 +1844,8 @@ mod tests {
             shutdown_sigterm_ms: 800,
             input_enabled: false,
             log_file: None,
+            watch_directory: None,
+            watch_ignore: Vec::new(),
         };
         assert_eq!(backoff_delay(1, &settings), Duration::from_millis(250));
     }
@@ -1770,14 +1859,19 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
             watch_ignore: Vec::new(),
-            watch_ignore_gitignore: false,
+            watch_ignore_gitignore: true,
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         }
     }
@@ -1802,49 +1896,44 @@ mod tests {
             shutdown_sigterm_ms: 0,
             input_enabled: true,
             log_file: None,
+            watch_directory: None,
+            watch_ignore: Vec::new(),
         }
     }
 
     #[tokio::test]
-    async fn success_last_keeps_tui_open_after_all_exited() {
-        let specs = vec![test_spec("a"), test_spec("b")];
-        let settings = test_settings(SuccessPolicy::Last, false);
-        let mut app = App::new(specs.clone(), settings.max_lines, settings.use_symbols, true);
-        let (event_tx, _event_rx) = mpsc::channel(4);
-        let (output_tx, _output_rx) = mpsc::channel(4);
-        let shutdown = ShutdownConfig::new(settings.shutdown_sigint_ms, settings.shutdown_sigterm_ms);
-        let mut manager = ProcessManager::new(specs, event_tx, output_tx, shutdown, false);
-        let mut output_state = OutputState::new(&app.processes, &settings);
-        let mut result = Ok(());
+    async fn last_and_all_success_policies_leave_the_supervisor_running() {
+        for success in [SuccessPolicy::Last, SuccessPolicy::All] {
+            let specs = vec![test_spec("a"), test_spec("b")];
+            let settings = test_settings(success, false);
+            let mut app = App::new(
+                specs.clone(),
+                settings.max_lines,
+                settings.use_symbols,
+                true,
+            );
+            let (event_tx, _event_rx) = mpsc::channel(4);
+            let (output_tx, _output_rx) = mpsc::channel(4);
+            let mut manager =
+                Supervisor::new(specs, event_tx, output_tx, ShutdownConfig::new(0, 0), false)
+                    .unwrap();
+            let mut output_state = OutputState::new(&app.processes, &settings);
+            let mut restart_attempts = HashMap::new();
 
-        handle_exit_policy(0, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        handle_exit_policy(1, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn success_all_keeps_tui_open_after_all_exited() {
-        let specs = vec![test_spec("a"), test_spec("b")];
-        let settings = test_settings(SuccessPolicy::All, false);
-        let mut app = App::new(specs.clone(), settings.max_lines, settings.use_symbols, true);
-        let (event_tx, _event_rx) = mpsc::channel(4);
-        let (output_tx, _output_rx) = mpsc::channel(4);
-        let shutdown = ShutdownConfig::new(settings.shutdown_sigint_ms, settings.shutdown_sigterm_ms);
-        let mut manager = ProcessManager::new(specs, event_tx, output_tx, shutdown, false);
-        let mut output_state = OutputState::new(&app.processes, &settings);
-        let mut result = Ok(());
-
-        handle_exit_policy(0, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        handle_exit_policy(1, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        assert!(result.is_ok());
+            for id in 0..2 {
+                let outcome = after_process_exit(
+                    id,
+                    Some(0),
+                    &mut app,
+                    &settings,
+                    &mut output_state,
+                    &mut manager,
+                    &mut restart_attempts,
+                );
+                assert!(outcome.is_none());
+                assert!(!manager.is_shutting_down());
+            }
+        }
     }
 
     #[test]
@@ -1857,14 +1946,19 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
             watch_ignore: Vec::new(),
-            watch_ignore_gitignore: false,
+            watch_ignore_gitignore: true,
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         };
         assert_eq!(format_command(&spec), "cargo run -- help");
@@ -1880,10 +1974,10 @@ mod tests {
 
     #[test]
     fn strip_existing_prefix_matches_known_formats() {
-        assert_eq!(strip_existing_prefix("api", "[api] hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api \u{203a} hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api: hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api - hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "[api] hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "api \u{203a} hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "api: hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "api - hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "hello"), "hello");
     }
 }

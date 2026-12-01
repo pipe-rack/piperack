@@ -5,13 +5,14 @@ Piperack is built in Rust and designed for performance and reliability. It follo
 ## Core Components
 
 ### 1. Main Entry Point (`main.rs`)
-The entry point parses CLI arguments and loads the configuration. It initializes the `ProcessManager` and the TUI `App`. It sets up the main event loop, which ticks at a fixed rate (to handle UI updates) and listens for asynchronous events.
+The entry point parses CLI arguments and loads the configuration. It initializes the `Supervisor` and the TUI `App`. It sets up the main event loop, which ticks at a fixed rate (to handle UI updates) and listens for asynchronous events.
 
-### 2. Process Manager (`runner.rs`, `process.rs`)
-The `ProcessManager` is responsible for spawning and managing OS processes.
+### 2. Process Supervisor (`supervisor.rs`, `supervisor/`)
+The `Supervisor` owns child processes and advances their lifecycle from the main event loop.
 - **Tokio:** Uses `tokio::process` for non-blocking process management.
 - **Output Streaming:** Captures `stdout` and `stderr` asynchronously and sends them via an `mpsc` channel to the main loop.
-- **Dependencies:** Handles dependency resolution (`depends_on`) and readiness checks (`ready_check`) before starting processes.
+- **Dependencies:** Validates the dependency graph before launch, starts processes when their dependencies are ready, and waits for dependents to stop before stopping their dependencies.
+- **Readiness:** Accepts asynchronous check results only for the launch that requested them.
 
 ### 3. Application State (`app.rs`)
 The `App` struct holds the state of the UI.
@@ -38,7 +39,8 @@ When an event is received, the `App` state is updated, and the UI is redrawn.
 - `src/main.rs`: Entry point and event loop.
 - `src/config.rs`: Configuration parsing (TOML).
 - `src/process.rs`: Process state and specification definitions.
-- `src/runner.rs`: Logic for spawning and managing processes.
+- `src/supervisor.rs`: Process lifecycle, dependency scheduling, and shutdown.
+- `src/supervisor/`: Dependency graph, process signals, output capture, and TCP readiness.
 - `src/app.rs`: UI state and logic (search, scroll, etc.).
 - `src/tui.rs`: Rendering logic using Ratatui.
 - `src/output.rs`: Log buffering and storage.

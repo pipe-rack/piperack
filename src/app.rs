@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
+use crate::display::LogRow;
 use crate::output::{sanitize_text, LogLine, StreamKind, TimelineBuffer, TimelineEntry};
 use crate::process::{ProcessSpec, ProcessState, ProcessStatus};
 
@@ -54,12 +55,9 @@ pub struct App {
     pub filter_query: Option<String>,
     /// Whether JSON formatting is enabled.
     pub json_formatting: bool,
-    /// Flag indicating if the application should exit.
-    pub should_quit: bool,
     /// Height of the log view area (for scrolling calculations).
     pub log_view_height: usize,
-    /// Width of the process list area (for mouse clicks).
-    pub process_list_width: u16,
+
     /// Whether the timeline view is active.
     pub timeline_view: bool,
     /// Whether the timeline is automatically following new output.
@@ -75,6 +73,12 @@ pub struct App {
     /// Whether to show the help modal/overlay.
     pub show_help: bool,
     log_viewport: Option<LogViewport>,
+    process_viewport: Option<(LogViewport, Vec<Option<usize>>)>,
+    log_rows: Vec<LogRow>,
+    row_scope: Option<SelectionScope>,
+    rows_dirty: bool,
+    row_filter: Option<String>,
+    row_json: bool,
     visible_raw_lines: Vec<String>,
     selection_start: Option<usize>,
     selection_end: Option<usize>,
@@ -120,7 +124,7 @@ pub struct LogViewport {
     pub height: u16,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectionScope {
     Timeline,
     Process(usize),
@@ -163,9 +167,7 @@ impl App {
             search_index: 0,
             filter_query: None,
             json_formatting: false,
-            should_quit: false,
             log_view_height: 0,
-            process_list_width: 0,
             timeline_view: false,
             timeline_follow: true,
             timeline_scroll: 0,
@@ -174,6 +176,12 @@ impl App {
             use_symbols,
             show_help: false,
             log_viewport: None,
+            process_viewport: None,
+            log_rows: Vec::new(),
+            row_scope: None,
+            rows_dirty: true,
+            row_filter: None,
+            row_json: false,
             visible_raw_lines: Vec::new(),
             selection_start: None,
             selection_end: None,
@@ -194,6 +202,7 @@ impl App {
     pub fn on_process_starting(&mut self, id: usize) {
         if let Some(process) = self.processes.get_mut(id) {
             process.status = ProcessStatus::Starting;
+            process.ready = false;
             process.pid = None;
             process.exit_code = None;
         }
@@ -215,44 +224,23 @@ impl App {
     }
 
     pub fn on_process_output(&mut self, id: usize, line: String, stream: StreamKind) {
-        let selected = self.selected == id;
-        let selected_follow = selected
-            .then(|| self.processes.get(id).map(|p| p.follow).unwrap_or(true))
-            .unwrap_or(false);
         if let Some(process) = self.processes.get_mut(id) {
-            let dropped = process.logs.push(LogLine {
+            process.logs.push(LogLine {
                 text: line.clone(),
                 stream,
             });
-            if dropped && !process.follow && process.scroll > 0 {
-                process.scroll -= 1;
-            }
         }
-
-        let dropped_timeline = self.timeline.push(TimelineEntry {
+        self.timeline.push(TimelineEntry {
             text: line,
             process_id: id,
         });
-        if dropped_timeline && !self.timeline_follow && self.timeline_scroll > 0 {
-            self.timeline_scroll -= 1;
-        }
-
-        if self.timeline_view {
-            if self.timeline_follow {
-                self.ensure_follow();
-            }
-        } else if selected && selected_follow {
-            self.ensure_follow();
-        }
-
-        if self.timeline_view || selected {
-            self.update_search_matches();
-        }
+        self.rows_dirty |= self.timeline_view || self.selected == id;
     }
 
     pub fn on_process_exited(&mut self, id: usize, code: Option<i32>) {
         if let Some(process) = self.processes.get_mut(id) {
             process.status = ProcessStatus::Exited { code };
+            process.ready = false;
             process.exit_code = code;
         }
     }
@@ -260,15 +248,17 @@ impl App {
     pub fn on_process_failed(&mut self, id: usize, error: String) {
         if let Some(process) = self.processes.get_mut(id) {
             process.status = ProcessStatus::Failed { error };
+            process.ready = false;
         }
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
         match mouse.kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                if mouse.column < self.process_list_width {
-                    let row = mouse.row.saturating_sub(1); // header offset
-                    if let Some(index) = self.process_index_at_visual_row(row) {
+                if let Some(index) = self.process_at(mouse.row, mouse.column) {
+                    if self.selected != index {
+                        self.exit_input_mode();
+                        self.clear_selection();
                         self.selected = index;
                         self.update_search_matches();
                     }
@@ -356,6 +346,8 @@ impl App {
                 if self.input.pop().is_some() {
                     let query = self.input.trim().to_string();
                     self.filter_query = if query.is_empty() { None } else { Some(query) };
+                    self.clear_selection();
+                    self.update_search_matches();
                 }
                 AppAction::None
             }
@@ -366,6 +358,8 @@ impl App {
                 self.input.push(c);
                 let query = self.input.trim().to_string();
                 self.filter_query = if query.is_empty() { None } else { Some(query) };
+                self.clear_selection();
+                self.update_search_matches();
                 AppAction::None
             }
             _ => AppAction::None,
@@ -391,6 +385,7 @@ impl App {
                     let query = self.input.trim().to_string();
                     self.search_query = if query.is_empty() { None } else { Some(query) };
                     self.update_search_matches();
+                    self.focus_search_match();
                 }
                 AppAction::None
             }
@@ -402,6 +397,7 @@ impl App {
                 let query = self.input.trim().to_string();
                 self.search_query = if query.is_empty() { None } else { Some(query) };
                 self.update_search_matches();
+                self.focus_search_match();
                 AppAction::None
             }
             _ => AppAction::None,
@@ -437,10 +433,7 @@ impl App {
 
     fn handle_normal_input(&mut self, key: KeyEvent) -> AppAction {
         match key.code {
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-                AppAction::Quit
-            }
+            KeyCode::Char('q') => AppAction::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 AppAction::CopySelection
             }
@@ -491,6 +484,8 @@ impl App {
             }
             KeyCode::Char('j') => {
                 self.json_formatting = !self.json_formatting;
+                self.clear_selection();
+                self.update_search_matches();
                 AppAction::None
             }
             KeyCode::Enter => {
@@ -574,180 +569,192 @@ impl App {
     }
 
     pub fn scroll_up(&mut self, amount: usize) {
-        let view = self.log_view_height.max(1);
+        self.refresh_log_rows();
         self.clear_selection();
-        if self.timeline_view {
-            let max_scroll = self.timeline.len().saturating_sub(view);
-            let current = if self.timeline_follow {
-                max_scroll
-            } else {
-                self.timeline_scroll
-            };
-            let next = current.saturating_sub(amount).min(max_scroll);
-            self.timeline_scroll = next;
-            self.timeline_follow = false;
-            return;
-        }
-
-        if let Some(process) = self.selected_process_mut() {
-            let len = process.logs.len();
-            let max_scroll = len.saturating_sub(view);
-            let current = if process.follow {
-                max_scroll
-            } else {
-                process.scroll
-            };
-            let next = current.saturating_sub(amount).min(max_scroll);
-            process.scroll = next;
-            process.follow = false;
-        }
+        self.set_scroll(self.scroll().saturating_sub(amount), false);
     }
 
     pub fn scroll_down(&mut self, amount: usize) {
-        let view = self.log_view_height.max(1);
+        self.refresh_log_rows();
         self.clear_selection();
-        if self.timeline_view {
-            let max_scroll = self.timeline.len().saturating_sub(view);
-            let current = if self.timeline_follow {
-                max_scroll
-            } else {
-                self.timeline_scroll
-            };
-            let next = (current + amount).min(max_scroll);
-            self.timeline_scroll = next;
-            self.timeline_follow = next == max_scroll;
-            return;
-        }
-
-        if let Some(process) = self.selected_process_mut() {
-            let len = process.logs.len();
-            let max_scroll = len.saturating_sub(view);
-            let current = if process.follow {
-                max_scroll
-            } else {
-                process.scroll
-            };
-            let next = (current + amount).min(max_scroll);
-            process.scroll = next;
-            process.follow = next == max_scroll;
-        }
+        let position = self.scroll().saturating_add(amount).min(self.max_scroll());
+        self.set_scroll(position, position == self.max_scroll());
     }
 
     pub fn scroll_to_top(&mut self) {
         self.clear_selection();
-        if self.timeline_view {
-            self.timeline_scroll = 0;
-            self.timeline_follow = false;
-            return;
-        }
-        if let Some(process) = self.selected_process_mut() {
-            process.scroll = 0;
-            process.follow = false;
-        }
+        self.set_scroll(0, false);
     }
 
     pub fn ensure_follow(&mut self) {
-        let view = self.log_view_height.max(1);
+        self.refresh_log_rows();
         self.clear_selection();
-        if self.timeline_view {
-            let max_scroll = self.timeline.len().saturating_sub(view);
-            self.timeline_scroll = max_scroll;
-            return;
+        self.set_scroll(self.max_scroll(), self.is_following());
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.log_rows
+            .len()
+            .saturating_sub(self.log_view_height.max(1))
+    }
+
+    fn scroll(&self) -> usize {
+        if self.is_following() {
+            self.max_scroll()
+        } else if self.timeline_view {
+            self.timeline_scroll.min(self.max_scroll())
+        } else {
+            self.selected_process()
+                .map_or(0, |p| p.scroll.min(self.max_scroll()))
         }
-        if let Some(process) = self.selected_process_mut() {
-            let len = process.logs.len();
-            let max_scroll = len.saturating_sub(view);
-            process.scroll = max_scroll;
+    }
+
+    fn set_scroll(&mut self, position: usize, follow: bool) {
+        if self.timeline_view {
+            self.timeline_scroll = position;
+            self.timeline_follow = follow;
+        } else if let Some(process) = self.selected_process_mut() {
+            process.scroll = position;
+            process.follow = follow;
         }
     }
 
     pub fn set_log_view_height(&mut self, height: usize) {
         self.log_view_height = height;
-        let view = height.max(1);
-        if self.timeline_view {
-            let max_scroll = self.timeline.len().saturating_sub(view);
-            if self.timeline_follow {
-                self.timeline_scroll = max_scroll;
-            } else {
-                self.timeline_scroll = self.timeline_scroll.min(max_scroll);
-            }
+        self.refresh_log_rows();
+    }
+
+    pub fn visible_log_rows(&self) -> &[LogRow] {
+        let start = self.scroll();
+        let end = start
+            .saturating_add(self.log_view_height)
+            .min(self.log_rows.len());
+        &self.log_rows[start..end]
+    }
+
+    pub fn has_log_rows(&self) -> bool {
+        !self.log_rows.is_empty()
+    }
+
+    fn refresh_log_rows(&mut self) {
+        let scope = self.current_selection_scope();
+        if !self.rows_dirty
+            && self.row_scope == Some(scope)
+            && self.row_filter == self.filter_query
+            && self.row_json == self.json_formatting
+        {
             return;
         }
+        let anchor = if self.row_scope == Some(scope) && !self.is_following() {
+            self.log_rows.get(self.scroll()).map(|row| row.position)
+        } else {
+            None
+        };
+        let previous_scroll = self.scroll();
+        let mut rows = std::mem::take(&mut self.log_rows);
+        rows.clear();
 
-        if let Some(process) = self.selected_process_mut() {
-            let max_scroll = process.logs.len().saturating_sub(view);
-            if process.follow {
-                process.scroll = max_scroll;
-            } else {
-                process.scroll = process.scroll.min(max_scroll);
+        let filter = self.filter_query.as_deref();
+        if self.timeline_view {
+            for (index, entry) in self.timeline.iter().enumerate() {
+                let name = &self.processes[entry.process_id].spec.name;
+                LogRow::append(
+                    &mut rows,
+                    entry.process_id,
+                    name,
+                    self.timeline.dropped() + index as u64,
+                    &entry.text,
+                    filter,
+                    self.json_formatting,
+                );
+            }
+        } else if let Some(process) = self.selected_process() {
+            for (index, line) in process.logs.iter().enumerate() {
+                LogRow::append(
+                    &mut rows,
+                    self.selected,
+                    &process.spec.name,
+                    process.logs.dropped() + index as u64,
+                    &line.text,
+                    filter,
+                    self.json_formatting,
+                );
             }
         }
+        self.log_rows = rows;
+        self.row_scope = Some(scope);
+        self.row_filter.clone_from(&self.filter_query);
+        self.row_json = self.json_formatting;
+        self.rows_dirty = false;
+
+        if self.is_following() {
+            self.set_scroll(self.max_scroll(), true);
+        } else if let Some(anchor) = anchor {
+            let position = self
+                .log_rows
+                .partition_point(|row| row.position < anchor)
+                .min(self.max_scroll());
+            if position != previous_scroll
+                || !self.log_rows.iter().any(|row| row.position == anchor)
+            {
+                self.clear_selection();
+            }
+            self.set_scroll(position, false);
+        }
+        self.rebuild_search_matches();
     }
 
     fn update_search_matches(&mut self) {
+        self.refresh_log_rows();
         self.search_index = 0;
-        let Some(query) = self.search_query.clone() else {
-            self.search_matches.clear();
-            return;
-        };
-        let mut matches = Vec::new();
-        if self.timeline_view {
-            for (idx, entry) in self.timeline.iter().enumerate() {
-                if entry.text.contains(&query) {
-                    matches.push(idx);
-                }
-            }
-        } else if let Some(process) = self.selected_process() {
-            for (idx, line) in process.logs.iter().enumerate() {
-                if line.text.contains(&query) {
-                    matches.push(idx);
-                }
-            }
+        self.rebuild_search_matches();
+    }
+
+    fn rebuild_search_matches(&mut self) {
+        self.search_matches.clear();
+        if let Some(query) = &self.search_query {
+            self.search_matches.extend(
+                self.log_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| row.text.contains(query).then_some(index)),
+            );
         }
-        self.search_matches = matches;
+        self.search_index = self
+            .search_index
+            .min(self.search_matches.len().saturating_sub(1));
     }
 
     fn jump_search(&mut self, forward: bool) {
-        if self.search_matches.is_empty() {
-            return;
-        }
-        if forward {
-            self.search_index = (self.search_index + 1) % self.search_matches.len();
-        } else if self.search_index == 0 {
-            self.search_index = self.search_matches.len() - 1;
-        } else {
-            self.search_index -= 1;
-        }
-        let view = self.log_view_height.max(1);
-        let target_line = self.selected_match_line();
-        if let Some(line) = target_line {
-            if self.timeline_view {
-                let max_scroll = self.timeline.len().saturating_sub(view);
-                let target = line.saturating_sub(view / 2).min(max_scroll);
-                self.timeline_scroll = target;
-                self.timeline_follow = false;
-            } else if let Some(process) = self.selected_process_mut() {
-                let max_scroll = process.logs.len().saturating_sub(view);
-                let target = line.saturating_sub(view / 2).min(max_scroll);
-                process.scroll = target;
-                process.follow = false;
-            }
+        self.refresh_log_rows();
+        let count = self.search_matches.len();
+        if count != 0 {
+            self.search_index = if forward {
+                (self.search_index + 1) % count
+            } else {
+                (self.search_index + count - 1) % count
+            };
+            self.focus_search_match();
         }
     }
 
-    pub fn selected_match_line(&self) -> Option<usize> {
-        if self.search_matches.is_empty() {
-            None
-        } else {
-            self.search_matches.get(self.search_index).copied()
+    fn focus_search_match(&mut self) {
+        if let Some(&row) = self.search_matches.get(self.search_index) {
+            self.clear_selection();
+            self.set_scroll(
+                row.saturating_sub(self.log_view_height / 2)
+                    .min(self.max_scroll()),
+                false,
+            );
         }
     }
 
     pub fn status_line(&self) -> String {
         if self.timeline_view {
             return format!(
-                "Timeline | lines: {} | follow: {} | ansi: {}",
+                "Timeline | lines: {} | dropped: {} | follow: {} | ansi: {}",
                 self.timeline.len(),
+                self.timeline.dropped(),
                 if self.timeline_follow { "on" } else { "off" },
                 if self.strip_ansi { "off" } else { "on" }
             );
@@ -775,11 +782,12 @@ impl App {
             .map(|t| format_duration(t.elapsed()))
             .unwrap_or_else(|| "-".into());
         format!(
-            "{} | status: {} | pid: {} | lines: {} | elapsed: {} | follow: {} | ansi: {} | input: {}",
+            "{} | status: {} | pid: {} | lines: {} | dropped: {} | elapsed: {} | follow: {} | ansi: {} | input: {}",
             process.spec.name,
             status,
             pid,
             lines,
+            process.logs.dropped(),
             elapsed,
             if process.follow { "on" } else { "off" },
             if self.strip_ansi { "off" } else { "on" },
@@ -822,7 +830,11 @@ impl App {
         }
         let start = self.selection_start?;
         let end = self.selection_end?;
-        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         if self.visible_raw_lines.is_empty() {
             return None;
         }
@@ -837,7 +849,11 @@ impl App {
         }
         let start = self.selection_start?;
         let end = self.selection_end?;
-        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         let max_idx = len.saturating_sub(1);
         Some((start.min(max_idx), end.min(max_idx)))
     }
@@ -867,7 +883,11 @@ impl App {
     }
 
     pub fn set_status_message(&mut self, message: impl Into<String>) {
-        self.set_status_message_with_level(message, StatusLevel::Info, Some(Duration::from_secs(3)));
+        self.set_status_message_with_level(
+            message,
+            StatusLevel::Info,
+            Some(Duration::from_secs(3)),
+        );
     }
 
     pub fn set_status_warning_for(&mut self, message: impl Into<String>, ttl: Duration) {
@@ -892,15 +912,18 @@ impl App {
         });
     }
 
+    pub fn set_process_viewport(&mut self, viewport: LogViewport, rows: Vec<Option<usize>>) {
+        self.process_viewport = Some((viewport, rows));
+    }
+
+    fn process_at(&self, row: u16, col: u16) -> Option<usize> {
+        let (viewport, rows) = self.process_viewport.as_ref()?;
+        rows.get(viewport.row_at(row, col)?).copied().flatten()
+    }
+
     fn log_row_at(&self, row: u16, col: u16) -> Option<usize> {
-        let viewport = self.log_viewport?;
-        if row < viewport.y || row >= viewport.y + viewport.height {
-            return None;
-        }
-        if col < viewport.x || col >= viewport.x + viewport.width {
-            return None;
-        }
-        Some((row - viewport.y) as usize)
+        let index = self.log_viewport?.row_at(row, col)?;
+        (index < self.visible_raw_lines.len()).then_some(index)
     }
 
     fn current_selection_scope(&self) -> SelectionScope {
@@ -912,13 +935,7 @@ impl App {
     }
 
     fn freeze_follow_for_selection(&mut self) {
-        if self.timeline_view {
-            self.timeline_follow = false;
-            return;
-        }
-        if let Some(process) = self.selected_process_mut() {
-            process.follow = false;
-        }
+        self.set_scroll(self.scroll(), false);
     }
 
     fn selection_scope_matches(&self, scope: SelectionScope) -> bool {
@@ -1003,35 +1020,13 @@ impl App {
             process.input_active = false;
         }
     }
+}
 
-    /// Maps a visual row index (accounting for group headers) to a process index.
-    pub fn process_index_at_visual_row(&self, row: u16) -> Option<usize> {
-        let mut current_ui_index = 0;
-        let mut last_tag: Option<&str> = None;
-
-        for (i, process) in self.processes.iter().enumerate() {
-            let tag = process
-                .spec
-                .tags
-                .first()
-                .map(|s| s.as_str())
-                .unwrap_or("Ungrouped");
-
-            if last_tag != Some(tag) {
-                // This is a header row
-                if current_ui_index == row {
-                    return None; // Clicked on header
-                }
-                current_ui_index += 1;
-                last_tag = Some(tag);
-            }
-
-            if current_ui_index == row {
-                return Some(i);
-            }
-            current_ui_index += 1;
-        }
-        None
+impl LogViewport {
+    fn row_at(self, row: u16, column: u16) -> Option<usize> {
+        let row = row.checked_sub(self.y)?;
+        let column = column.checked_sub(self.x)?;
+        (row < self.height && column < self.width).then_some(row as usize)
     }
 }
 
@@ -1042,9 +1037,9 @@ fn strip_carriage(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use crate::output::LogLine;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use std::collections::HashMap;
 
     fn make_spec(name: &str) -> ProcessSpec {
         ProcessSpec {
@@ -1055,6 +1050,9 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
@@ -1063,6 +1061,8 @@ mod tests {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         }
     }
@@ -1117,7 +1117,7 @@ mod tests {
             width: 10,
             height: 10,
         });
-        app.process_list_width = 0;
+        app.visible_raw_lines = vec!["a".to_string(), "b".to_string()];
         app.processes[0].follow = true;
         let mouse = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1138,6 +1138,23 @@ mod tests {
         app.selection_end = Some(1);
         app.timeline_view = true;
         assert!(app.selection_range().is_none());
+    }
+
+    #[test]
+    fn filtered_json_rows_drive_scroll_and_search() {
+        let mut app = make_app();
+        app.json_formatting = true;
+        app.filter_query = Some("alpha".to_string());
+        app.on_process_output(0, "filtered out".to_string(), StreamKind::Stdout);
+        app.on_process_output(0, r#"{"alpha":1,"beta":2}"#.to_string(), StreamKind::Stdout);
+        app.search_query = Some("alpha".to_string());
+        app.set_log_view_height(2);
+
+        assert_eq!(app.log_rows.len(), 4);
+        assert_eq!(app.search_matches, vec![1]);
+        assert_eq!(app.visible_log_rows()[0].text, r#"  "beta": 2"#);
+        app.scroll_up(1);
+        assert_eq!(app.visible_log_rows()[0].text, r#"  "alpha": 1,"#);
     }
 
     #[test]

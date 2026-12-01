@@ -1,0 +1,80 @@
+name: Documentation
+
+on:
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'website/**'
+      - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'website/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to GitHub Pages
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Read Pages settings
+        id: pages
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        uses: actions/configure-pages@v5
+      - run: npm ci
+      - name: Build and check links
+        env:
+          DOCS_BASE: ${{ steps.pages.outputs.base_path }}
+          CHECK_BASE: /${{ github.event.repository.name }}
+          DOCS_SITE: ${{ steps.pages.outputs.origin }}
+          PAGES_CONFIGURED: ${{ steps.pages.outcome }}
+        run: |
+          if [ "$PAGES_CONFIGURED" != success ]; then
+            export DOCS_BASE="$CHECK_BASE"
+          fi
+          npm run build
+          npm run check:links
+      - name: Upload Pages artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/dist
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: piperack-documentation-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish to Pages
+        id: publish
+        uses: actions/deploy-pages@v5

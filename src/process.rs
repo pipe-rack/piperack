@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::config::ReadinessCheck;
+use crate::config::{HealthSettings, ReadinessCheck};
 use crate::output::LogBuffer;
 
 /// Specification for a process to be run.
@@ -26,6 +26,12 @@ pub struct ProcessSpec {
     pub env: HashMap<String, String>,
     /// Whether to restart the process on failure.
     pub restart_on_fail: bool,
+    /// Whether a natural exit with code zero counts as a failure.
+    pub fail_on_zero: bool,
+    /// Whether a manual or watch restart can ignore unavailable dependencies.
+    pub restart_ignores_deps: bool,
+    /// Restart this service when its failed dependencies become ready again.
+    pub restart_with_deps: bool,
     /// Initial follow state for logs.
     pub follow: bool,
     /// Optional command to run before the main process.
@@ -42,6 +48,8 @@ pub struct ProcessSpec {
     pub depends_on: Vec<String>,
     /// Configuration for checking if the process is ready.
     pub ready_check: Option<ReadinessCheck>,
+    pub ready_timeout_ms: u64,
+    pub health: Option<HealthSettings>,
     /// Tags for grouping.
     pub tags: Vec<String>,
 }
@@ -119,6 +127,9 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
@@ -127,6 +138,8 @@ mod tests {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         };
         let state = ProcessState::new(spec, 10);

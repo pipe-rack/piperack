@@ -4,6 +4,9 @@
 //! and drawing the application state using `ratatui`.
 
 use std::io::{self, Stdout};
+use std::ops::{Deref, DerefMut};
+
+use crossterm::cursor::Show;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -14,40 +17,74 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 use ratatui::Terminal;
 
 use crate::ansi::ansi_spans;
 use crate::app::{App, InputMode, LogViewport};
+use crate::display;
 use crate::output::sanitize_text;
 use crate::process::ProcessStatus;
 
 /// Type alias for the specific terminal backend used.
 pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
-/// Initializes the terminal for TUI mode.
-///
-/// Enables raw mode, enters the alternate screen, and creates a `ratatui` Terminal instance.
-pub fn init_terminal() -> io::Result<TuiTerminal> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    Terminal::new(backend)
+/// Restores terminal state if setup fails, drawing fails, or the application unwinds.
+pub struct TerminalSession {
+    terminal: Option<TuiTerminal>,
+    active: bool,
 }
 
-/// Restores the terminal to its original state.
-///
-/// Disables raw mode, leaves the alternate screen, and shows the cursor.
-pub fn restore_terminal(mut terminal: TuiTerminal) -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-    Ok(())
+pub fn init_terminal() -> io::Result<TerminalSession> {
+    enable_raw_mode()?;
+    let mut session = TerminalSession {
+        terminal: None,
+        active: true,
+    };
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    session.terminal = Some(Terminal::new(CrosstermBackend::new(stdout))?);
+    Ok(session)
+}
+
+impl TerminalSession {
+    pub fn restore(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.active) {
+            return Ok(());
+        }
+        let raw = disable_raw_mode();
+        let screen = execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            Show
+        );
+        raw.and(screen)
+    }
+}
+
+impl Deref for TerminalSession {
+    type Target = TuiTerminal;
+
+    fn deref(&self) -> &Self::Target {
+        self.terminal
+            .as_ref()
+            .expect("initialized terminal session")
+    }
+}
+
+impl DerefMut for TerminalSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.terminal
+            .as_mut()
+            .expect("initialized terminal session")
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 /// Draws the current application state to the terminal.
@@ -64,8 +101,8 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(28), Constraint::Percentage(72)])
             .split(vertical[0]);
-        
-        app.process_list_width = main[0].width;
+
+        let mut process_items = Vec::new();
 
         let mut list_items = Vec::new();
         let mut ui_selected_index = 0;
@@ -74,7 +111,7 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
 
         for (proc_idx, process) in app.processes.iter().enumerate() {
             let tag = process.spec.tags.first().map(|s| s.as_str()).unwrap_or("Ungrouped");
-            
+
             if last_tag.as_deref() != Some(tag) {
                 // Add header
                 let header = ListItem::new(Line::from(vec![
@@ -82,6 +119,7 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
                     Span::styled(tag, Style::default().fg(Color::DarkGray)),
                 ]));
                 list_items.push(header);
+                process_items.push((None, 1));
                 current_ui_index += 1;
                 last_tag = Some(tag.to_string());
             }
@@ -95,13 +133,12 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
             let status = status_char(&process.status, app.use_symbols);
             let preview = process
                 .logs
-                .iter()
                 .last()
                 .map(|l| strip_carriage(&sanitize_text(&l.text, true)))
                 .unwrap_or_default();
-            
+
             let mut text = Text::default();
-            
+
             let (indent_str, name_mod) = if is_selected {
                 ("▶ ", Modifier::BOLD)
             } else {
@@ -134,6 +171,7 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
                     Span::styled(trimmed, base_style)
                 ]));
             }
+            process_items.push((Some(proc_idx), text.lines.len()));
             list_items.push(ListItem::new(text));
             current_ui_index += 1;
         }
@@ -143,17 +181,24 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
             .selected_process()
             .map(|process| process.input_active)
             .unwrap_or(false);
+        let list_block = Block::default()
+            .title("Processes")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(border_style);
+        let process_area = list_block.inner(main[0]);
         let list = List::new(list_items)
-            .block(
-                Block::default()
-                    .title("Processes")
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(border_style),
-            )
+            .block(list_block)
             .highlight_style(Style::default().add_modifier(Modifier::BOLD));
-
-        frame.render_stateful_widget(list, main[0], &mut list_state(ui_selected_index, current_ui_index));
+        let mut state = list_state(ui_selected_index, current_ui_index);
+        frame.render_stateful_widget(list, main[0], &mut state);
+        let rows = process_items.iter().skip(state.offset())
+            .flat_map(|&(process, height)| std::iter::repeat_n(process, height))
+            .take(process_area.height as usize)
+            .collect();
+        app.set_process_viewport(LogViewport {
+            x: process_area.x, y: process_area.y, width: process_area.width, height: process_area.height,
+        }, rows);
 
         let log_block = Block::default()
             .title(log_title(app))
@@ -168,7 +213,7 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
         let log_height = log_area.height as usize;
         app.set_log_view_height(log_height);
 
-        let (log_lines, total, raw_lines) = render_log_lines(app, log_height, log_area.width as usize);
+        let (log_lines, raw_lines) = render_log_lines(app, log_area.width as usize);
         app.set_log_viewport(LogViewport {
             x: log_area.x,
             y: log_area.y,
@@ -176,7 +221,7 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
             height: log_area.height,
         });
         app.set_visible_raw_lines(raw_lines);
-        let paragraph = Paragraph::new(log_lines).block(log_block).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(log_lines).block(log_block);
 
         frame.render_widget(paragraph, main[1]);
 
@@ -228,7 +273,7 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
         );
         frame.render_widget(status, vertical[1]);
 
-        if total == 0 {
+        if !app.has_log_rows() {
             let empty = Paragraph::new("No output yet")
                 .style(Style::default().fg(Color::DarkGray))
                 .block(Block::default());
@@ -275,12 +320,12 @@ pub fn draw(app: &mut App, terminal: &mut TuiTerminal) -> io::Result<()> {
                         .border_type(BorderType::Rounded),
                 )
                 .style(Style::default().bg(Color::DarkGray).fg(Color::White));
-            
-            // Clear the area first to ensure readability? 
+
+            // Clear the area first to ensure readability?
             // Ratatui renders back-to-front, so just drawing on top is fine.
             // But we need a clearing widget if the background is transparent.
             // Paragraph with bg color is enough.
-            
+
             frame.render_widget(ratatui::widgets::Clear, popup_area);
             frame.render_widget(help_block, popup_area);
         }
@@ -342,232 +387,56 @@ fn log_title(app: &App) -> String {
     }
 }
 
-fn render_log_lines(app: &App, height: usize, width: usize) -> (Text<'static>, usize, Vec<String>) {
-    if height == 0 {
-        return (Text::default(), 0, Vec::new());
-    }
+fn render_log_lines(app: &App, width: usize) -> (Text<'static>, Vec<String>) {
+    let rows = app.visible_log_rows();
+    let selection = app.selection_range_for(rows.len());
+    let mut lines = Vec::with_capacity(rows.len());
+    let mut clipboard = Vec::with_capacity(rows.len());
 
-    // Helper to process a single log line
-    let process_line = |text: &str, name: &str, color: Option<&str>| -> (Vec<Line<'static>>, Vec<String>) {
-        let plain = strip_carriage(&sanitize_text(text, true));
-        if let Some(query) = &app.filter_query {
-            if !plain.contains(query) {
-                return (Vec::new(), Vec::new());
-            }
-        }
-
-        let content_plain = if app.json_formatting {
-            crate::output::format_json(&plain)
+    for (index, row) in rows.iter().enumerate() {
+        let process = &app.processes[row.process].spec;
+        let prefix = format!("{} › ", process.name);
+        let prefix = if row.position.1 == 0 {
+            prefix
         } else {
-            plain.clone()
+            " ".repeat(display::width(&prefix))
         };
-        let raw_lines: Vec<String> = plain.lines().map(|line| line.to_string()).collect();
+        let mut spans = vec![Span::styled(
+            prefix,
+            process_color(process.color.as_deref()),
+        )];
 
-        let name_style = process_color(color);
-        let prefix = format!("{} \u{203a} ", name);
-        let prefix_len = prefix.chars().count();
-        let indent = " ".repeat(prefix_len);
-        let use_ansi = !app.strip_ansi && !app.json_formatting && app.search_query.is_none();
-
-        if use_ansi {
-            let lines = text
-                .lines()
-                .enumerate()
-                .map(|(i, line)| {
-                    let current_prefix = if i == 0 { &prefix } else { &indent };
-                    let mut spans = Vec::new();
-                    spans.push(Span::styled(current_prefix.to_string(), name_style));
-                    spans.extend(ansi_spans(line));
-                    let trimmed = truncate_spans(spans, width.saturating_sub(1));
-                    Line::from(trimmed)
-                })
-                .collect();
-            return (lines, raw_lines);
-        }
-
-        let lines = content_plain
-            .lines()
-            .enumerate()
-            .map(|(i, line)| {
-                let current_prefix = if i == 0 { &prefix } else { &indent };
-                let combined = format!("{}{}", current_prefix, line);
-                let trimmed = truncate(&combined, width.saturating_sub(1));
-
-                // Highlighting logic
-                if let Some(query) = &app.search_query {
-                    if !query.is_empty() && trimmed.contains(query) {
-                        let mut spans = Vec::new();
-                        let highlight_style = Style::default().fg(Color::Black).bg(Color::Yellow);
-                        let mut last_idx = 0;
-
-                        for (idx, match_str) in trimmed.match_indices(query) {
-                            if idx > last_idx {
-                                let pre_match = &trimmed[last_idx..idx];
-                                // Apply prefix style if this part overlaps with prefix
-                                // This is complex because prefix is also styled.
-                                // Simplification: Apply standard prefix styling logic to the whole chunk,
-                                // but that's hard if chunk is split.
-                                // Better approach: Re-construct spans from the highlighted chunks.
-
-                                // To handle prefix styling correctly with arbitrary highlighting is complex.
-                                // We will prioritize highlighting.
-                                // But we should try to keep prefix color if possible.
-
-                                // Let's iterate chars or use a simpler heuristic.
-                                // If the chunk starts before prefix_len, it is part of prefix.
-
-                                // Actually, let's keep it simple: Highlighting overrides everything.
-                                // For non-highlighted parts, we check if they belong to prefix.
-
-                                // Check if this span is fully inside prefix
-                                // It's easier to just push spans and let them handle their own style?
-                                // No, span style is fixed.
-
-                                spans.push(Span::raw(pre_match.to_string()));
-                            }
-                            spans.push(Span::styled(match_str.to_string(), highlight_style));
-                            last_idx = idx + match_str.len();
-                        }
-                        if last_idx < trimmed.len() {
-                            spans.push(Span::raw(trimmed[last_idx..].to_string()));
-                        }
-
-                        // Now fix styles for non-highlighted parts
-                        // This is a post-processing step on spans?
-                        // Or we just accept that searching breaks standard coloring for that line.
-                        // Let's try to restore prefix color.
-                        // This is getting complicated for a "quick" fix.
-                        // The simplest "good enough" is: Highlight matches, everything else is raw/default.
-                        // The prefix color is nice though.
-
-                        // Let's do this: Iterate the spans we just made.
-                        // For each raw span, if it overlaps with the prefix range (0..prefix_len), style that intersection.
-                        // Since `trimmed` includes prefix.
-
-                        let mut styled_spans = Vec::new();
-                        let mut current_pos = 0;
-                        let prefix_width = current_prefix.chars().count(); // approximation
-
-                        for span in spans {
-                            let content = span.content.clone();
-                            let len = content.chars().count();
-                            if span.style == highlight_style {
-                                styled_spans.push(span);
-                            } else {
-                                // This is a non-match span. Check overlap with prefix.
-                                let end_pos = current_pos + len;
-                                if current_pos < prefix_width {
-                                    // Simple heuristic: if it ends within or at prefix width, style as prefix.
-                                    if end_pos <= prefix_width {
-                                        styled_spans.push(Span::styled(content, name_style));
-                                    } else if current_pos >= prefix_width {
-                                        styled_spans.push(Span::raw(content));
-                                    } else {
-                                        // Overlaps boundary. Use raw to avoid complexity.
-                                        styled_spans.push(Span::raw(content));
-                                    }
-                                } else {
-                                    styled_spans.push(Span::raw(content));
-                                }
-                            }
-                            current_pos += len;
-                        }
-                        return Line::from(styled_spans);
-                    }
-                }
-
-                if trimmed.starts_with(current_prefix) {
-                    let rest = trimmed
-                        .strip_prefix(current_prefix)
-                        .unwrap_or("")
-                        .to_string();
-                    Line::from(vec![
-                        Span::styled(current_prefix.to_string(), name_style),
-                        Span::raw(rest),
-                    ])
-                } else {
-                    Line::from(Span::raw(trimmed))
-                }
-            })
-            .collect();
-        (lines, raw_lines)
-    };
-
-    let mut lines = Vec::new();
-    let mut total_filtered = 0;
-    let mut raw_lines = Vec::new();
-
-    if app.timeline_view {
-        let _total = app.timeline.len();
-        // For timeline, iterating everything might be slow if huge buffer.
-        // But for <50k lines it's usually instant in Rust.
-        // We collect all matching lines to calculate scroll.
-
-        // Optimization: if no filter and not json, keep old logic?
-        // Let's rely on speed for now.
-
-        // We need to support scrolling.
-        // It's hard to map 'scroll' index to filtered index efficiently without caching.
-        // Simple approach: Collect ALL matching display lines, then slice.
-
-        let mut all_lines = Vec::new();
-        for entry in app.timeline.iter() {
-            let (name, color) = app
-                .processes
-                .get(entry.process_id)
-                .map(|p| (p.spec.name.as_str(), p.spec.color.as_deref()))
-                .unwrap_or(("process", None));
-            let (rendered, raw) = process_line(&entry.text, name, color);
-            all_lines.extend(rendered);
-            raw_lines.extend(raw);
-        }
-        total_filtered = all_lines.len();
-
-        let start = if app.timeline_follow {
-            total_filtered.saturating_sub(height)
+        if let Some(query) = &app.search_query {
+            highlight_search(&mut spans, &row.text, query);
+        } else if let Some(ansi) = row.ansi.as_ref().filter(|_| !app.strip_ansi) {
+            spans.extend(ansi_spans(ansi));
         } else {
-            app.timeline_scroll
-                .min(total_filtered.saturating_sub(height))
-        };
-        let end = (start + height).min(total_filtered);
-        lines = all_lines[start..end].to_vec();
-        raw_lines = raw_lines[start..end].to_vec();
-    } else if let Some(process) = app.selected_process() {
-        let mut all_lines = Vec::new();
-        let mut all_raw = Vec::new();
-        let name = process.spec.name.as_str();
-        let color = process.spec.color.as_deref();
-
-        for entry in process.logs.iter() {
-            // Strip existing prefix if present in raw log to avoid double prefixing?
-            // The original logic stripped it.
-            let text = strip_existing_prefix(name, &entry.text);
-            let (rendered, raw) = process_line(&text, name, color);
-            all_lines.extend(rendered);
-            all_raw.extend(raw);
+            spans.push(Span::raw(row.text.clone()));
         }
-        total_filtered = all_lines.len();
 
-        let start = if process.follow {
-            total_filtered.saturating_sub(height)
-        } else {
-            process.scroll.min(total_filtered.saturating_sub(height))
-        };
-        let end = (start + height).min(total_filtered);
-        lines = all_lines[start..end].to_vec();
-        raw_lines = all_raw[start..end].to_vec();
-    }
-
-    if let Some((start, end)) = app.selection_range_for(raw_lines.len()) {
-        let selection_style = Style::default().bg(Color::DarkGray);
-        for (idx, line) in lines.iter_mut().enumerate() {
-            if idx >= start && idx <= end {
-                line.style = line.style.patch(selection_style);
-            }
+        let mut line = Line::from(truncate_spans(spans, width));
+        if selection.is_some_and(|(start, end)| (start..=end).contains(&index)) {
+            line.style = line.style.bg(Color::DarkGray);
         }
+        lines.push(line);
+        clipboard.push(row.text.clone());
     }
+    (Text::from(lines), clipboard)
+}
 
-    (Text::from(lines), total_filtered, raw_lines)
+fn highlight_search(spans: &mut Vec<Span<'static>>, text: &str, query: &str) {
+    let style = Style::default().fg(Color::Black).bg(Color::Yellow);
+    let mut start = 0;
+    for (offset, matched) in text.match_indices(query) {
+        if offset > start {
+            spans.push(Span::raw(text[start..offset].to_string()));
+        }
+        spans.push(Span::styled(matched.to_string(), style));
+        start = offset + matched.len();
+    }
+    if start < text.len() {
+        spans.push(Span::raw(text[start..].to_string()));
+    }
 }
 
 fn list_state(selected: usize, len: usize) -> ratatui::widgets::ListState {
@@ -625,22 +494,6 @@ fn status_char(status: &ProcessStatus, use_symbols: bool) -> char {
     }
 }
 
-fn strip_existing_prefix(name: &str, text: &str) -> String {
-    let candidates = [
-        format!("[{}] ", name),
-        format!("[{}]", name),
-        format!("{} \u{203a} ", name),
-        format!("{}: ", name),
-        format!("{} - ", name),
-    ];
-    for candidate in candidates {
-        if let Some(rest) = text.strip_prefix(&candidate) {
-            return rest.trim_start().to_string();
-        }
-    }
-    text.to_string()
-}
-
 fn status_style(status: &ProcessStatus) -> Style {
     match status {
         ProcessStatus::Idle => Style::default().fg(Color::DarkGray),
@@ -658,52 +511,46 @@ fn status_style(status: &ProcessStatus) -> Style {
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
+    let text = display::expand_tabs(text, 0);
+    if display::width(&text) <= max {
+        text
+    } else if max > 0 {
+        format!("{}~", display::fit(&text, max - 1))
+    } else {
+        String::new()
     }
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut out = text.chars().take(max.saturating_sub(1)).collect::<String>();
-    out.push('~');
-    out
 }
 
-fn truncate_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+fn truncate_spans(mut spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     if max == 0 {
         return Vec::new();
     }
-    let total_len: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-    if total_len <= max {
+    let mut columns = 0;
+    for span in &mut spans {
+        if span.content.contains(char::is_control) {
+            span.content = display::expand_tabs(&span.content, columns).into();
+        }
+        columns += display::width(&span.content);
+    }
+    if columns <= max {
         return spans;
     }
 
-    let mut remaining = max.saturating_sub(1);
-    let mut out = Vec::new();
+    let mut available = max - 1;
+    let mut fitted = Vec::new();
     for span in spans {
-        if remaining == 0 {
+        let text = display::fit(&span.content, available);
+        let truncated = text.len() < span.content.len();
+        if !text.is_empty() {
+            available -= display::width(text);
+            fitted.push(Span::styled(text.to_string(), span.style));
+        }
+        if truncated {
             break;
         }
-        let content = span.content.as_ref();
-        let count = content.chars().count();
-        if count <= remaining {
-            out.push(span);
-            remaining -= count;
-        } else {
-            let truncated = content.chars().take(remaining).collect::<String>();
-            out.push(Span::styled(truncated, span.style));
-            remaining = 0;
-        }
     }
-
-    if let Some(last) = out.last_mut() {
-        let mut content = last.content.to_string();
-        content.push('~');
-        last.content = content.into();
-    } else {
-        out.push(Span::raw("~"));
-    }
-    out
+    fitted.push(Span::raw("~"));
+    fitted
 }
 
 fn strip_carriage(text: &str) -> String {
@@ -716,10 +563,19 @@ mod tests {
 
     #[test]
     fn strip_existing_prefix_removes_known_prefixes() {
-        assert_eq!(strip_existing_prefix("api", "[api] hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api: hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api - hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "nope"), "nope");
+        assert_eq!(
+            crate::output::strip_process_prefix("api", "[api] hello"),
+            "hello"
+        );
+        assert_eq!(
+            crate::output::strip_process_prefix("api", "api: hello"),
+            "hello"
+        );
+        assert_eq!(
+            crate::output::strip_process_prefix("api", "api - hello"),
+            "hello"
+        );
+        assert_eq!(crate::output::strip_process_prefix("api", "nope"), "nope");
     }
 
     #[test]
@@ -731,12 +587,12 @@ mod tests {
 
     #[test]
     fn truncate_spans_limits_total_width() {
-        let spans = vec![
-            Span::raw("abc"),
-            Span::raw("def"),
-        ];
+        let spans = vec![Span::raw("abc"), Span::raw("def")];
         let truncated = truncate_spans(spans, 4);
-        let text = truncated.iter().map(|s| s.content.to_string()).collect::<String>();
+        let text = truncated
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect::<String>();
         assert!(text.ends_with("~"));
         assert!(text.len() <= 5);
     }
@@ -752,7 +608,10 @@ mod tests {
     fn status_style_reflects_state() {
         assert_eq!(status_style(&ProcessStatus::Idle).fg, Some(Color::DarkGray));
         assert_eq!(status_style(&ProcessStatus::Running).fg, Some(Color::Green));
-        assert_eq!(status_style(&ProcessStatus::Starting).fg, Some(Color::Yellow));
+        assert_eq!(
+            status_style(&ProcessStatus::Starting).fg,
+            Some(Color::Yellow)
+        );
         assert_eq!(
             status_style(&ProcessStatus::Exited { code: Some(1) }).fg,
             Some(Color::Red)

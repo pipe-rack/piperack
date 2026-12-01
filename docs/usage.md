@@ -44,12 +44,20 @@ piperack --names "api,web" "cargo run" "npm start"
 | `--timestamp` | Prepend timestamp to each line. |
 | `--output <mode>` | Output mode for `--no-ui`: `combined`, `grouped`, `raw`. |
 | `--success <policy>` | Exit policy: `first`, `last`, `all`. |
-| `--kill-others` | Kill all processes if one exits. |
-| `--kill-others-on-fail` | Kill all processes if one fails. |
+| `--kill-others` | Stop the other processes and return the triggering process’s success or failure. |
+| `--kill-others-on-fail` | Stop the other processes and exit with an error if one fails. |
 | `--restart-tries <n>` | Max restart attempts for `restart_on_fail`. |
 | `--restart-delay-ms <ms>` | Delay before restarting (ms). |
+| `--shutdown-sigint-ms <ms>` | Wait after SIGINT before escalating. |
+| `--shutdown-sigterm-ms <ms>` | Wait after SIGTERM before force-killing. |
 | `--no-input` | Disable input forwarding. |
 | `--log-file <tpl>` | Log file template (e.g. `logs/{name}.log`). |
+
+### Grouped output and log files
+
+With `--no-ui --output grouped`, Piperack prints each run once. It keeps the newest `max_lines` lines per process and reports how many older lines it dropped. The TUI status line also reports lines evicted from its scrollback.
+
+Set `--log-file 'logs/{name}.log'` or `log_file` in the configuration to write every line as it arrives, including lines later evicted from memory. Each Piperack invocation opens a fresh file at the configured path.
 
 ### Update Hints
 
@@ -70,14 +78,17 @@ When defining processes inline with `--name <name> ... -- <cmd>`, you can use th
 | `--color <color>` | Override process color. |
 | `--follow` / `--no-follow` | Enable/disable auto-follow. |
 | `--restart-on-fail` | Restart if the process fails. |
+| `--fail-on-zero` | Treat a natural exit with code zero as a failure. |
+| `--restart-ignores-deps` | Allow manual and watch-triggered restarts with unavailable dependencies outside the restart group. |
 | `--pre <cmd>` | Command to run before the main process. |
-| `--watch <path>` | Watch path for changes. |
-| `--watch-ignore <path>` | Ignore path when watching. |
+| `--watch <path>` | Watch a path or quoted glob for changes. |
+| `--watch-ignore <path>` | Ignore a path or glob when watching. |
+| `--watch-ignore-gitignore` / `--no-watch-ignore-gitignore` | Respect or bypass Git ignore rules for this process. |
 | `--watch-debounce-ms <ms>` | Debounce time for watch events. |
 
 **Example:**
 ```bash
-piperack --name api --cwd ./backend --watch src -- cargo run
+piperack --name api --cwd ./backend --watch "src/**/*.rs" --watch '!**/*_test.rs' -- cargo run
 ```
 
 ### Shorthand Mode
@@ -94,8 +105,20 @@ For quickly running multiple commands, you can use aligned lists.
 
 **Example:**
 ```bash
-piperack --names "api,web" --cwd "./api" "./web" "cargo run" "npm start"
+piperack --names "api,web" --cwd "./api" --cwd "./web" "cargo run" "npm start"
 ```
+
+## Shutdown and restarts
+
+When Piperack shuts down, it stops dependents before their dependencies. For example, if `web` depends on `api` and `api` depends on `db`, Piperack waits for `web` to stop before signaling `api`, then waits for `api` before signaling `db`. Independent branches can stop in parallel. This applies to Ctrl+C, SIGTERM, quitting the TUI, and shutdown triggered by an exit policy.
+
+During shutdown, wait one second and press Ctrl+C again to force-stop the remaining processes in the same order. In the TUI, pressing `q` again has the same effect. Outside shutdown, Ctrl+C copies the current selection in the TUI.
+
+Restarting a group stops its selected processes in reverse dependency order and starts them in dependency order. Restarting a single process waits for its dependencies to be ready. A dependency failure leaves already-running dependents alone unless a configured exit policy triggers shutdown.
+
+Piperack restores the terminal and starts ordered shutdown if the TUI fails. A forced operating-system kill such as `kill -9` prevents Piperack from running its cleanup.
+
+The log view truncates long lines to fit the terminal width. Copying a selected row preserves its full text. JSON formatting, filtering, searching, and mouse selection use the displayed rows.
 
 ## TUI Controls
 
