@@ -26,6 +26,10 @@ pub struct ProcessSpec {
     pub env: HashMap<String, String>,
     /// Whether to restart the process on failure.
     pub restart_on_fail: bool,
+    /// Whether a natural exit with code zero counts as a failure.
+    pub fail_on_zero: bool,
+    /// Whether a manual or watch restart can ignore unavailable dependencies.
+    pub restart_ignores_deps: bool,
     /// Initial follow state for logs.
     pub follow: bool,
     /// Optional command to run before the main process.
@@ -119,6 +123,8 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),

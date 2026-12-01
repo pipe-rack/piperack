@@ -59,6 +59,8 @@ cmd = "cargo run"
 | `env` | `map` | Environment variables (e.g., `{ PORT = "3000" }`). |
 | `color` | `string` | Color for the process name (e.g., "blue", "red"). |
 | `restart_on_fail` | `boolean` | Restart the process if it exits with a non-zero code. |
+| `fail_on_zero` | `boolean` | `false` | Count a natural exit with code zero as a failure. |
+| `restart_ignores_deps` | `boolean` | `false` | Allow manual and watch-triggered restarts with unavailable dependencies outside the restart group. |
 | `follow` | `boolean` | Automatically follow logs when selected (default: `true`). |
 | `pre_cmd` | `string` | Command to run *before* starting the main command. |
 | `depends_on` | `list` | List of process names that must be ready before this one starts. |

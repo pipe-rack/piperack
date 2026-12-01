@@ -70,6 +70,8 @@ When defining processes inline with `--name <name> ... -- <cmd>`, you can use th
 | `--color <color>` | Override process color. |
 | `--follow` / `--no-follow` | Enable/disable auto-follow. |
 | `--restart-on-fail` | Restart if the process fails. |
+| `--fail-on-zero` | Treat a natural exit with code zero as a failure. |
+| `--restart-ignores-deps` | Allow manual and watch-triggered restarts with unavailable dependencies outside the restart group. |
 | `--pre <cmd>` | Command to run before the main process. |
 | `--watch <path>` | Watch path for changes. |
 | `--watch-ignore <path>` | Ignore path when watching. |

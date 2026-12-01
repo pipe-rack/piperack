@@ -1,0 +1,18 @@
+# Run with piperack --config examples/dependencies.toml
+[[process]]
+name = "migration"
+cmd = "echo migrations-complete"
+ready_check = { log = "migrations-complete" }
+
+[[process]]
+name = "api"
+cmd = "sh -c 'echo api-ready; sleep 30'"
+depends_on = ["migration"]
+ready_check = { log = "api-ready" }
+fail_on_zero = true
+
+[[process]]
+name = "web"
+cmd = "sh -c 'echo web-ready; sleep 30'"
+depends_on = ["api"]
+restart_ignores_deps = true

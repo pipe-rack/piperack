@@ -1049,6 +1049,8 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),

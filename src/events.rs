@@ -37,6 +37,8 @@ pub enum Event {
     ReadinessPassed { id: usize, generation: u64 },
     /// A process is waiting on its dependencies to become ready.
     ProcessWaiting { id: usize, deps: Vec<String> },
+    /// An explicit restart bypassed dependencies that are unavailable.
+    RestartIgnoringDependencies { id: usize, deps: Vec<String> },
     /// A line of output (stdout or stderr) was received from a process.
     ProcessOutput {
         id: usize,

@@ -43,6 +43,7 @@ struct ManagedProcess {
     pre_completed: bool,
     retry_at: Option<Instant>,
     waiting_on: Vec<usize>,
+    ignored_on_restart: Vec<usize>,
     stop: Option<StopRequest>,
 }
 
@@ -144,6 +145,7 @@ impl Supervisor {
                 pre_completed: false,
                 retry_at: None,
                 waiting_on: Vec::new(),
+                ignored_on_restart: Vec::new(),
                 stop: None,
             })
             .collect();
@@ -183,9 +185,9 @@ impl Supervisor {
                 .all(|process| process.retry_at.is_none())
             && !self.processes.iter().enumerate().any(|(id, process)| {
                 process.pending
-                    && self.dependencies.upstream[id]
-                        .iter()
-                        .all(|&dep| self.processes[dep].ready)
+                    && self.dependencies.upstream[id].iter().all(|&dep| {
+                        self.processes[dep].ready || process.ignored_on_restart.contains(&dep)
+                    })
             })
     }
 
@@ -239,10 +241,14 @@ impl Supervisor {
                 }
             }
 
-            let missing: Vec<_> = self.dependencies.upstream[id]
+            let (ignored, missing): (Vec<_>, Vec<_>) = self.dependencies.upstream[id]
                 .iter()
                 .copied()
                 .filter(|&dep| !self.processes[dep].ready)
+                .partition(|dep| self.processes[id].ignored_on_restart.contains(dep));
+            let ignored_names: Vec<_> = ignored
+                .iter()
+                .map(|&dep| self.processes[dep].spec.name.clone())
                 .collect();
             let process = &mut self.processes[id];
             if missing.is_empty() {
@@ -250,6 +256,12 @@ impl Supervisor {
                 process.retry_at = None;
                 process.pending = false;
                 if !process.pre_completed {
+                    if !ignored_names.is_empty() {
+                        self.notices.push_back(Event::RestartIgnoringDependencies {
+                            id,
+                            deps: ignored_names,
+                        });
+                    }
                     process.generation += 1;
                     self.notices.push_back(Event::ProcessStarting { id });
                 }
@@ -364,6 +376,9 @@ impl Supervisor {
         let no_check = phase == Phase::Main && spec.ready_check.is_none();
         let stdin = child.stdin.take();
         self.processes[id].pre_completed = false;
+        if phase == Phase::Main {
+            self.processes[id].ignored_on_restart.clear();
+        }
         self.processes[id].run = Some(Run {
             phase,
             child,
@@ -414,6 +429,7 @@ impl Supervisor {
         let process = &mut self.processes[id];
         process.pending = true;
         process.retry_at = Some(Instant::now() + delay);
+        process.ignored_on_restart.clear();
     }
 
     pub fn restart_if_started(&mut self, id: usize) -> bool {
@@ -428,6 +444,13 @@ impl Supervisor {
         if !self.shutting_down {
             for &id in ids {
                 self.request_stop(id, ProcessSignal::SigInt, true);
+                if self.processes[id].spec.restart_ignores_deps {
+                    self.processes[id].ignored_on_restart = self.dependencies.upstream[id]
+                        .iter()
+                        .copied()
+                        .filter(|dep| !ids.contains(dep))
+                        .collect();
+                }
             }
         }
     }
@@ -451,6 +474,7 @@ impl Supervisor {
         process.retry_at = None;
         process.pre_completed = false;
         process.waiting_on.clear();
+        process.ignored_on_restart.clear();
         process.pending = restart && process.run.is_none();
         process.stop = process
             .run
@@ -472,7 +496,8 @@ impl Supervisor {
             }
             // The leader can exit while commands it launched are still in the group.
             force_kill(&mut run.child, run.pid);
-            process.ready &= status.as_ref().is_ok_and(|status| status.success());
+            process.ready &=
+                !process.spec.fail_on_zero && status.as_ref().is_ok_and(|status| status.success());
             run.exit = Some(status);
         }
         if group_has_live_processes(run.pid) {
@@ -497,6 +522,9 @@ impl Supervisor {
                 process.pre_completed = true;
             }
             (Phase::PreCommand, Ok(status)) => self.fail(id, format!("pre_cmd exited {status}")),
+            (Phase::Main, Ok(status)) if status.success() && process.spec.fail_on_zero => {
+                self.fail(id, "exited with code 0 (fail_on_zero)".to_string());
+            }
             (Phase::Main, Ok(status)) => {
                 self.notices.push_back(Event::ProcessExited {
                     id,

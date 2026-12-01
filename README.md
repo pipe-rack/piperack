@@ -49,6 +49,7 @@ piperack --config examples/full_stack.toml
 - [Installation](docs/installation.md)
 - [Usage](docs/usage.md)
 - [Configuration](docs/configuration.md)
+- [Process dependencies](docs/dependencies.md) and [upgrading from 0.2.4](docs/upgrading.md).
 - [Architecture](docs/architecture.md)
 - [Testing](docs/testing.md)
 

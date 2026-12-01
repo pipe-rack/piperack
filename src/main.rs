@@ -137,6 +137,12 @@ struct Cli {
     /// Restart CLI-defined processes on failure.
     #[arg(long)]
     restart_on_fail: bool,
+    /// Count exit code zero as a failure for CLI-defined processes.
+    #[arg(long)]
+    fail_on_zero: bool,
+    /// Allow CLI-defined processes to restart with unavailable dependencies.
+    #[arg(long)]
+    restart_ignores_deps: bool,
     /// Process definitions: --name <name> -- <cmd> [args...]
     #[arg(trailing_var_arg = true)]
     args: Vec<String>,
@@ -152,8 +158,15 @@ enum Commands {
     Banner,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Optional background work such as an offline DNS lookup must not delay exit.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Some(command) = &cli.command {
         match command {
@@ -292,6 +305,12 @@ async fn main() -> Result<()> {
                 );
             }
             Event::ReadinessPassed { id, generation } => manager.mark_ready(id, generation),
+            Event::RestartIgnoringDependencies { id, deps } => {
+                emit_tool_message(
+                    id, format!("not waiting for {}", deps.join(", ")),
+                    &mut app, &settings, &mut output_state,
+                );
+            }
             Event::ProcessWaiting { id, deps } => {
                 let name = app
                     .processes
@@ -614,7 +633,7 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings)> {
             let cli_specs = parse_named_commands(cli)?;
             specs.extend(cli_specs);
         } else {
-            let cli_specs = parse_cli_processes(&cli.args, cli.restart_on_fail)?;
+            let cli_specs = parse_cli_processes(&cli.args, cli.restart_on_fail, cli.fail_on_zero, cli.restart_ignores_deps)?;
             specs.extend(cli_specs);
         }
     }
@@ -658,6 +677,8 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
         color: config.color,
         env: config.env.unwrap_or_default(),
         restart_on_fail: config.restart_on_fail.unwrap_or(false),
+        fail_on_zero: config.fail_on_zero.unwrap_or(false),
+        restart_ignores_deps: config.restart_ignores_deps.unwrap_or(false),
         follow: config.follow.unwrap_or(true),
         pre_cmd: config.pre_cmd,
         watch_paths: config.watch.unwrap_or_default(),
@@ -670,7 +691,7 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
     })
 }
 
-fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<ProcessSpec>> {
+fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: bool, restart_ignores_deps: bool) -> Result<Vec<ProcessSpec>> {
     let mut specs = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
@@ -692,6 +713,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
         let mut watch_ignore_gitignore = false;
         let mut watch_debounce_ms = 200;
         let mut restart_on_fail_local = restart_on_fail;
+        let mut fail_on_zero_local = fail_on_zero;
+        let mut restart_ignores_deps_local = restart_ignores_deps;
         let mut pre_cmd = None;
         while idx < args.len() && args[idx] != "--" {
             match args[idx].as_str() {
@@ -731,6 +754,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
                 "--no-restart-on-fail" => {
                     restart_on_fail_local = false;
                 }
+                "--fail-on-zero" => fail_on_zero_local = true,
+                "--restart-ignores-deps" => restart_ignores_deps_local = true,
                 "--pre" => {
                     idx += 1;
                     pre_cmd = Some(
@@ -796,6 +821,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool) -> Result<Vec<Pro
             color,
             env,
             restart_on_fail: restart_on_fail_local,
+            fail_on_zero: fail_on_zero_local,
+            restart_ignores_deps: restart_ignores_deps_local,
             follow,
             pre_cmd,
             watch_paths,
@@ -1072,6 +1099,8 @@ fn parse_named_commands(cli: &Cli) -> Result<Vec<ProcessSpec>> {
             color,
             env: env_maps[idx].clone(),
             restart_on_fail: cli.restart_on_fail,
+            fail_on_zero: cli.fail_on_zero,
+            restart_ignores_deps: cli.restart_ignores_deps,
             follow: true,
             pre_cmd: pre_cmds.get(idx).cloned().unwrap_or(None),
             watch_paths: Vec::new(),
@@ -1572,7 +1601,7 @@ mod tests {
             "pnpm".to_string(),
             "dev".to_string(),
         ];
-        let specs = parse_cli_processes(&args, false).unwrap();
+        let specs = parse_cli_processes(&args, false, false, false).unwrap();
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].name, "api");
         assert_eq!(specs[0].cmd, "cargo");
@@ -1648,6 +1677,8 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
@@ -1727,6 +1758,8 @@ mod tests {
             color: None,
             env: HashMap::new(),
             restart_on_fail: false,
+            fail_on_zero: false,
+            restart_ignores_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
