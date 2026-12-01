@@ -76,7 +76,20 @@ jobs:
           m = re.match(r"(\s*version\s*=\s*\")([^\"]+)(\")", lines[version_line_index])
           lines[version_line_index] = f"{m.group(1)}{new_version}{m.group(3)}"
 
+          lock_path = Path("Cargo.lock")
+          lock_text = lock_path.read_text()
+          package = r'(^name = "piperack"\nversion = ")[^"\n]+(")$'
+          new_lock, count = re.subn(
+              package,
+              lambda match: f"{match[1]}{new_version}{match[2]}",
+              lock_text,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("Expected exactly one piperack package in Cargo.lock")
+
           path.write_text("\n".join(lines) + "\n")
+          lock_path.write_text(new_lock)
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"version={new_version}\n")
@@ -86,7 +99,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml
+          git add Cargo.toml Cargo.lock
           git commit -m "Bump version to v${{ steps.bump.outputs.version }}"
       - name: Tag and push
         shell: bash
