@@ -75,8 +75,11 @@ pub enum Event {
     Restart { id: usize },
     /// A newer version is available.
     UpdateAvailable { current: String, latest: String },
-    /// The application received a shutdown signal (e.g. SIGINT/SIGTERM).
-    Shutdown { signal: ProcessSignal },
+    /// The application received a shutdown signal.
+    Shutdown {
+        signal: ProcessSignal,
+        received: &'static str,
+    },
     /// Raw bytes received from the application's standard input.
     Stdin(Vec<u8>),
     /// A keyboard event received from the user.

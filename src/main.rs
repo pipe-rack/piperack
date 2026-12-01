@@ -27,6 +27,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::builder::styling::{AnsiColor, Effects, Style};
 use clap::builder::Styles;
 use clap::{CommandFactory, Parser, Subcommand};
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
@@ -520,11 +521,16 @@ async fn run() -> Result<()> {
                         app.set_status_warning_for(message, UPDATE_HINT_TTL);
                     }
                 }
-                Event::Shutdown { signal } => {
-                    if !shutdown_in_progress {
+                Event::Shutdown { signal, received } => {
+                    if received == "SIGHUP" {
+                        drop(terminal.take());
+                        shutdown_with_active_processes = false;
+                    }
+                    if shutdown_in_progress {
+                        force_shutdown_if_due(shutdown_started_at, &mut manager, &mut app);
+                    } else {
                         app.set_status_warning_persistent(format!(
-                            "received {}, shutting down",
-                            signal.label()
+                            "received {received}, shutting down"
                         ));
                         manager.begin_shutdown(signal);
                     }
@@ -533,8 +539,23 @@ async fn run() -> Result<()> {
                     manager.send_input_bytes_to_all(&bytes).await;
                 }
                 Event::Key(key) => {
-                    let action = app.handle_key(key);
-                    handle_app_action(action, &mut app, &mut manager, &mut restart_attempts).await;
+                    if key.kind != KeyEventKind::Release {
+                        let ctrl_c = key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL);
+                        let quit = key.code == KeyCode::Char('q') && key.modifiers.is_empty();
+                        if shutdown_in_progress && (ctrl_c || quit) {
+                            force_shutdown_if_due(shutdown_started_at, &mut manager, &mut app);
+                        } else {
+                            let action = app.handle_key(key);
+                            handle_app_action(
+                                action,
+                                &mut app,
+                                &mut manager,
+                                &mut restart_attempts,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 Event::Mouse(mouse) => {
                     let action = app.handle_mouse(mouse);
@@ -559,7 +580,7 @@ async fn run() -> Result<()> {
             }
             if manager.is_shutting_down() && shutdown_started_at.is_none() {
                 shutdown_started_at = Some(Instant::now());
-                shutdown_with_active_processes = !manager.is_stopped();
+                shutdown_with_active_processes = terminal.is_some() && !manager.is_stopped();
             }
         }
     })
@@ -601,22 +622,32 @@ fn inline_cli_args(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString>
 }
 
 fn spawn_input_listener(tx: mpsc::Sender<Event>) {
-    std::thread::spawn(move || loop {
-        if crossterm::event::poll(Duration::from_millis(100)).unwrap_or(false) {
-            match crossterm::event::read() {
-                Ok(crossterm::event::Event::Key(key)) => {
-                    let _ = tx.blocking_send(Event::Key(key));
+    std::thread::spawn(move || {
+        while !tx.is_closed() {
+            if crossterm::event::poll(Duration::from_millis(100)).unwrap_or(false) {
+                match crossterm::event::read() {
+                    Ok(crossterm::event::Event::Key(key)) => {
+                        let _ = tx.blocking_send(Event::Key(key));
+                    }
+                    Ok(crossterm::event::Event::Mouse(mouse)) => {
+                        let _ = tx.blocking_send(Event::Mouse(mouse));
+                    }
+                    Ok(crossterm::event::Event::Resize(width, height)) => {
+                        let _ = tx.blocking_send(Event::Resize { width, height });
+                    }
+                    _ => {}
                 }
-                Ok(crossterm::event::Event::Mouse(mouse)) => {
-                    let _ = tx.blocking_send(Event::Mouse(mouse));
-                }
-                Ok(crossterm::event::Event::Resize(width, height)) => {
-                    let _ = tx.blocking_send(Event::Resize { width, height });
-                }
-                _ => {}
             }
         }
     });
+}
+
+fn force_shutdown_if_due(started: Option<Instant>, manager: &mut Supervisor, app: &mut App) {
+    if started.is_some_and(|start| start.elapsed() >= Duration::from_secs(1))
+        && manager.force_shutdown()
+    {
+        app.set_status_warning_persistent("force-stopping remaining processes");
+    }
 }
 
 fn spawn_signal_listener(tx: mpsc::Sender<Event>) -> Result<()> {
@@ -625,25 +656,55 @@ fn spawn_signal_listener(tx: mpsc::Sender<Event>) -> Result<()> {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigint = signal(SignalKind::interrupt())?;
         let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = if hangup_is_ignored()? {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
         tokio::spawn(async move {
-            let signal = tokio::select! {
-                _ = sigint.recv() => ProcessSignal::SigInt,
-                _ = sigterm.recv() => ProcessSignal::SigTerm,
-            };
-            let _ = tx.send(Event::Shutdown { signal }).await;
+            loop {
+                let (signal, received) = tokio::select! {
+                    _ = sigint.recv() => (ProcessSignal::SigInt, "SIGINT"),
+                    _ = sigterm.recv() => (ProcessSignal::SigTerm, "SIGTERM"),
+                    _ = async {
+                        match sighup.as_mut() {
+                            Some(signal) => signal.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => (ProcessSignal::SigTerm, "SIGHUP"),
+                };
+                if tx.send(Event::Shutdown { signal, received }).await.is_err() {
+                    break;
+                }
+            }
         });
     }
     #[cfg(not(unix))]
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = tx
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if tx
                 .send(Event::Shutdown {
                     signal: ProcessSignal::SigInt,
+                    received: "Ctrl+C",
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
     });
     Ok(())
+}
+
+#[cfg(unix)]
+fn hangup_is_ignored() -> std::io::Result<bool> {
+    let mut previous = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // Query the inherited disposition without replacing it, as nohup sets SIG_IGN.
+    if unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), previous.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { previous.assume_init() }.sa_sigaction == libc::SIG_IGN)
 }
 
 fn spawn_update_check(tx: mpsc::Sender<Event>) {

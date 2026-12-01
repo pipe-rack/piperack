@@ -36,6 +36,7 @@ pub struct Supervisor {
     output_tx: mpsc::Sender<Event>,
     shutdown: ShutdownConfig,
     shutting_down: bool,
+    force_shutdown: bool,
     lossy_output: bool,
 }
 
@@ -204,6 +205,7 @@ impl Supervisor {
             output_tx,
             shutdown,
             shutting_down: false,
+            force_shutdown: false,
             lossy_output,
         })
     }
@@ -719,6 +721,15 @@ impl Supervisor {
         }
     }
 
+    pub fn force_shutdown(&mut self) -> bool {
+        if self.shutting_down && !self.force_shutdown {
+            self.force_shutdown = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn request_stop(&mut self, id: usize, signal: ProcessSignal, restart: bool) {
         let process = &mut self.processes[id];
         process.ready = false;
@@ -843,9 +854,12 @@ impl Supervisor {
                 continue;
             }
 
-            let Some(stage) = self.shutdown.next_stage(stop.signal, run.shutdown, now) else {
-                continue;
+            let stage = if self.force_shutdown && run.shutdown != Some(ShutdownStage::Kill) {
+                Some(ShutdownStage::Kill)
+            } else {
+                self.shutdown.next_stage(stop.signal, run.shutdown, now)
             };
+            let Some(stage) = stage else { continue };
 
             run.shutdown = Some(stage);
             if let Some(signal) = stage.signal() {
@@ -853,6 +867,15 @@ impl Supervisor {
                 self.notices.push_back(Event::ProcessSignal { id, signal });
             } else {
                 force_kill(&mut run.child, run.pid);
+                self.notices.push_back(Event::ProcessDiagnostic {
+                    id,
+                    message: if cfg!(unix) {
+                        "sent SIGKILL"
+                    } else {
+                        "force-stopped process"
+                    }
+                    .to_string(),
+                });
             }
         }
     }

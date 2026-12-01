@@ -15,3 +15,4 @@
 - Health checks can monitor running services when configured with `health_check`.
 - The watch flag now matches its name. `watch_ignore_gitignore = true` skips Git-ignored paths, and that is the default. If you previously set `true` to see ignored files, change it to `false`.
 - Watch entries can name paths that appear after startup. To exclude paths, use project-wide `watch_ignore` or negative watch globs such as `!**/*_test.go`.
+- A second Ctrl+C during shutdown force-stops the remaining processes after a one-second grace period. In the TUI, a second `q` also works.

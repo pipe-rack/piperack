@@ -112,6 +112,8 @@ piperack --names "api,web" --cwd "./api" --cwd "./web" "cargo run" "npm start"
 
 When Piperack shuts down, it stops dependents before their dependencies. For example, if `web` depends on `api` and `api` depends on `db`, Piperack waits for `web` to stop before signaling `api`, then waits for `api` before signaling `db`. Independent branches can stop in parallel. This applies to Ctrl+C, SIGTERM, quitting the TUI, and shutdown triggered by an exit policy.
 
+During shutdown, wait one second and press Ctrl+C again to force-stop the remaining processes in the same order. In the TUI, pressing `q` again has the same effect. Outside shutdown, Ctrl+C copies the current selection in the TUI.
+
 Restarting a group stops its selected processes in reverse dependency order and starts them in dependency order. Restarting a single process waits for its dependencies to be ready. A dependency failure leaves already-running dependents alone unless a configured exit policy triggers shutdown.
 
 Piperack restores the terminal and starts ordered shutdown if the TUI fails. A forced operating-system kill such as `kill -9` prevents Piperack from running its cleanup.
