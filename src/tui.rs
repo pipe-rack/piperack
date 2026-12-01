@@ -4,6 +4,9 @@
 //! and drawing the application state using `ratatui`.
 
 use std::io::{self, Stdout};
+use std::ops::{Deref, DerefMut};
+
+use crossterm::cursor::Show;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -25,29 +28,50 @@ use crate::process::ProcessStatus;
 /// Type alias for the specific terminal backend used.
 pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
-/// Initializes the terminal for TUI mode.
-///
-/// Enables raw mode, enters the alternate screen, and creates a `ratatui` Terminal instance.
-pub fn init_terminal() -> io::Result<TuiTerminal> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    Terminal::new(backend)
+/// Restores terminal state if setup fails, drawing fails, or the application unwinds.
+pub struct TerminalSession {
+    terminal: Option<TuiTerminal>,
+    active: bool,
 }
 
-/// Restores the terminal to its original state.
-///
-/// Disables raw mode, leaves the alternate screen, and shows the cursor.
-pub fn restore_terminal(mut terminal: TuiTerminal) -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-    Ok(())
+pub fn init_terminal() -> io::Result<TerminalSession> {
+    enable_raw_mode()?;
+    let mut session = TerminalSession { terminal: None, active: true };
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    session.terminal = Some(Terminal::new(CrosstermBackend::new(stdout))?);
+    Ok(session)
+}
+
+impl TerminalSession {
+    pub fn restore(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.active) {
+            return Ok(());
+        }
+        let raw = disable_raw_mode();
+        let screen = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, Show);
+        raw.and(screen)
+    }
+}
+
+impl Deref for TerminalSession {
+    type Target = TuiTerminal;
+
+    fn deref(&self) -> &Self::Target {
+        self.terminal.as_ref().expect("initialized terminal session")
+    }
+}
+
+impl DerefMut for TerminalSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.terminal.as_mut().expect("initialized terminal session")
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 /// Draws the current application state to the terminal.

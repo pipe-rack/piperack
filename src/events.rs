@@ -27,6 +27,8 @@ impl ProcessSignal {
 /// Represents an event in the application's main event loop.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// Advance the supervisor and redraw an idle terminal.
+    Tick,
     /// A process is about to start.
     ProcessStarting { id: usize },
     /// A process has started successfully.

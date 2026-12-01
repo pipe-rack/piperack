@@ -107,6 +107,8 @@ When Piperack shuts down, it stops dependents before their dependencies. For exa
 
 Restarting a group stops its selected processes in reverse dependency order and starts them in dependency order. Restarting a single process waits for its dependencies to be ready. A dependency failure leaves already-running dependents alone unless a configured exit policy triggers shutdown.
 
+Piperack restores the terminal and starts ordered shutdown if the TUI fails. A forced operating-system kill such as `kill -9` prevents Piperack from running its cleanup.
+
 ## TUI Controls
 
 Once Piperack is running, use these keys to interact with the interface.

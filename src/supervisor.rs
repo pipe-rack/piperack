@@ -860,6 +860,22 @@ impl Supervisor {
     }
 }
 
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        // Emergency cleanup if orderly shutdown itself could not finish.
+        for &id in self.dependencies.startup_order.iter().rev() {
+            let process = &mut self.processes[id];
+            if let Some(probe) = process.port_probe.take() {
+                probe.abort();
+            }
+            if let Some(run) = process.run.as_mut() {
+                run.cancel_checks();
+                force_kill(&mut run.child, run.pid);
+            }
+        }
+    }
+}
+
 impl Run {
     fn cancel_checks(&mut self) {
         for task in [self.readiness_task.take(), self.health_task.take()]
