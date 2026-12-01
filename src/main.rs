@@ -11,7 +11,7 @@ mod config;
 mod events;
 mod output;
 mod process;
-mod runner;
+mod supervisor;
 mod tui;
 mod update;
 mod watch;
@@ -31,8 +31,8 @@ use crate::app::{App, AppAction};
 use crate::config::ProcessConfig;
 use crate::events::{Event, ProcessSignal};
 use crate::output::StreamKind;
-use crate::process::{ProcessSpec, ProcessState, ProcessStatus};
-use crate::runner::{ProcessManager, ShutdownConfig};
+use crate::process::{ProcessSpec, ProcessState};
+use crate::supervisor::{ShutdownConfig, Supervisor};
 use crate::update::check_for_update;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -181,13 +181,13 @@ async fn main() -> Result<()> {
     let (output_tx, mut output_rx) = mpsc::channel(256);
     spawn_update_check(event_tx.clone());
     let shutdown = ShutdownConfig::new(settings.shutdown_sigint_ms, settings.shutdown_sigterm_ms);
-    let mut manager = ProcessManager::new(
+    let mut manager = Supervisor::new(
         specs.clone(),
         event_tx.clone(),
         output_tx.clone(),
         shutdown,
         !settings.no_ui,
-    );
+    )?;
     let mut app = App::new(
         specs,
         settings.max_lines,
@@ -196,8 +196,7 @@ async fn main() -> Result<()> {
     );
     let mut restart_attempts: HashMap<usize, u32> = HashMap::new();
 
-    manager.start_all().await?;
-
+    spawn_signal_listener(event_tx.clone())?;
     let mut terminal = if settings.no_ui {
         None
     } else {
@@ -213,50 +212,47 @@ async fn main() -> Result<()> {
         spawn_stdin_listener(event_tx.clone());
     }
     watch::spawn_watchers(&app.processes, event_tx.clone());
-    spawn_signal_listener(event_tx.clone());
 
     let mut ticker = tokio::time::interval(tick_rate);
     let mut result = Ok(());
     let mut output_state = OutputState::new(&app.processes, &settings);
-    let mut shutdown_in_progress = false;
     let mut shutdown_started_at: Option<Instant> = None;
+    let mut shutdown_with_active_processes = false;
     const MIN_SHUTDOWN_DISPLAY: Duration = Duration::from_millis(1500);
     const MIN_SIGNAL_DISPLAY: Duration = Duration::from_millis(1500);
     const UPDATE_HINT_TTL: Duration = Duration::from_secs(10);
-    let mut shutdown_pending: Option<ProcessSignal> = None;
-    let mut shutdown_dispatch_at: Option<Instant> = None;
     let mut last_signal_at: Option<Instant> = None;
 
     loop {
-        let event = tokio::select! {
-            biased;
-            Some(event) = event_rx.recv() => event,
-            Some(event) = output_rx.recv() => event,
-            _ = ticker.tick() => {
-                manager.poll_exits().await;
-                if let Some(signal) = shutdown_pending {
-                    if shutdown_dispatch_at
-                        .map(|when| Instant::now() >= when)
-                        .unwrap_or(false)
-                    {
-                        shutdown_in_progress = true;
-                        shutdown_started_at = Some(Instant::now());
-                        shutdown_pending = None;
-                        shutdown_dispatch_at = None;
-                        manager.begin_shutdown_all(signal).await;
+        let event = if let Some(event) = manager.next_notice() {
+            event
+        } else {
+            tokio::select! {
+                biased;
+                Some(event) = event_rx.recv() => event,
+                _ = ticker.tick() => {
+                    manager.poll();
+                    if manager.has_notices() {
+                        continue;
                     }
+                    if manager.is_shutting_down() {
+                        let grace_elapsed = settings.no_ui || !shutdown_with_active_processes || shutdown_started_at
+                            .is_some_and(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY);
+                        if manager.is_stopped() && grace_elapsed {
+                            break;
+                        }
+                    } else if manager.is_idle() {
+                        result = completion_result(&settings, &output_state, &manager);
+                        if settings.no_ui {
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                if shutdown_in_progress
-                    && output_state.all_exited()
-                    && shutdown_started_at
-                        .map(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY)
-                        .unwrap_or(false)
-                {
-                    app.should_quit = true;
-                }
-                continue;
+                Some(event) = output_rx.recv() => event,
             }
         };
+        let shutdown_in_progress = manager.is_shutting_down();
 
         match event {
             Event::ProcessStarting { id } => {
@@ -294,10 +290,8 @@ async fn main() -> Result<()> {
                     &settings,
                     &mut output_state,
                 );
-                if let Err(e) = manager.mark_ready(id).await {
-                     app.on_process_failed(id, e.to_string());
-                }
             }
+            Event::ReadinessPassed { id, generation } => manager.mark_ready(id, generation),
             Event::ProcessWaiting { id, deps } => {
                 let name = app
                     .processes
@@ -331,7 +325,11 @@ async fn main() -> Result<()> {
                     output_state.log_event(id, &line_for_output, &app, &settings);
                 }
             }
-            Event::ProcessExited { id, code } => {
+            Event::ProcessExited {
+                id,
+                code,
+                requested,
+            } => {
                 app.on_process_exited(id, code);
                 let name = app
                     .processes
@@ -357,47 +355,17 @@ async fn main() -> Result<()> {
                     None => "process ended".to_string(),
                 };
                 emit_tool_message(id, line, &mut app, &settings, &mut output_state);
-                let restart_info = if shutdown_in_progress {
-                    None
-                } else {
-                    handle_restart(
-                        id,
-                        code,
-                        &app,
-                        &settings,
-                        &mut restart_attempts,
-                        &event_tx,
-                    )
-                };
-                if let Some(info) = restart_info {
-                    emit_tool_message(
-                        id,
-                        format_restart_message(&info),
-                        &mut app,
-                        &settings,
-                        &mut output_state,
-                    );
-                }
-                if shutdown_in_progress {
-                    output_state.handle_exit(id, code);
-                    let ready_to_exit = output_state.all_exited()
-                        && shutdown_started_at
-                            .map(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY)
-                            .unwrap_or(false);
-                    if ready_to_exit {
-                        app.should_quit = true;
-                    }
-                } else {
-                    handle_exit_policy(
+                output_state.handle_exit(id, if requested { Some(0) } else { code });
+                if !shutdown_in_progress && !requested {
+                    after_process_exit(
                         id,
                         code,
                         &mut app,
                         &settings,
                         &mut output_state,
                         &mut manager,
-                        &mut result,
-                    )
-                    .await;
+                        &mut restart_attempts,
+                    );
                 }
             }
             Event::ProcessFailed { id, error } => {
@@ -424,47 +392,17 @@ async fn main() -> Result<()> {
                     &settings,
                     &mut output_state,
                 );
-                let restart_info = if shutdown_in_progress {
-                    None
-                } else {
-                    handle_restart(
-                        id,
-                        Some(1),
-                        &app,
-                        &settings,
-                        &mut restart_attempts,
-                        &event_tx,
-                    )
-                };
-                if let Some(info) = restart_info {
-                    emit_tool_message(
-                        id,
-                        format_restart_message(&info),
-                        &mut app,
-                        &settings,
-                        &mut output_state,
-                    );
-                }
-                if shutdown_in_progress {
-                    output_state.handle_exit(id, Some(1));
-                    let ready_to_exit = output_state.all_exited()
-                        && shutdown_started_at
-                            .map(|start| start.elapsed() >= MIN_SHUTDOWN_DISPLAY)
-                            .unwrap_or(false);
-                    if ready_to_exit {
-                        app.should_quit = true;
-                    }
-                } else {
-                    handle_exit_policy(
+                output_state.handle_exit(id, Some(1));
+                if !shutdown_in_progress {
+                    after_process_exit(
                         id,
                         Some(1),
                         &mut app,
                         &settings,
                         &mut output_state,
                         &mut manager,
-                        &mut result,
-                    )
-                    .await;
+                        &mut restart_attempts,
+                    );
                 }
             }
             Event::ProcessSignal { id, signal } => {
@@ -474,7 +412,7 @@ async fn main() -> Result<()> {
                     .map(|p| p.spec.name.as_str())
                     .unwrap_or("process");
                 let label = signal.label();
-                if shutdown_in_progress || shutdown_pending.is_some() {
+                if shutdown_in_progress {
                     app.set_status_warning_persistent(format!(
                         "shutting down — sent {} to {}",
                         label, name
@@ -495,8 +433,8 @@ async fn main() -> Result<()> {
                 );
             }
             Event::Restart { id } => {
-                if let Err(err) = manager.restart_process(id).await {
-                    app.on_process_failed(id, err.to_string());
+                if manager.restart_if_started(id) {
+                    restart_attempts.remove(&id);
                 }
             }
             Event::UpdateAvailable { current, latest } => {
@@ -513,46 +451,23 @@ async fn main() -> Result<()> {
             }
             Event::Shutdown { signal } => {
                 if !shutdown_in_progress {
-                    let label = signal.label();
-                    app.should_quit = false;
                     app.set_status_warning_persistent(format!(
                         "received {}, shutting down",
-                        label
+                        signal.label()
                     ));
-                    shutdown_pending = Some(signal);
-                    shutdown_dispatch_at = if settings.no_ui {
-                        Some(Instant::now())
-                    } else {
-                        None
-                    };
+                    manager.begin_shutdown(signal);
                 }
             }
             Event::Stdin(bytes) => {
-                if let Err(err) = manager.send_input_bytes_to_all(&bytes).await {
-                    app.set_status_message(format!("Input failed: {}", err));
-                }
+                manager.send_input_bytes_to_all(&bytes).await;
             }
             Event::Key(key) => {
                 let action = app.handle_key(key);
-                handle_app_action(
-                    action,
-                    &mut app,
-                    &mut manager,
-                    &mut restart_attempts,
-                    &event_tx,
-                )
-                .await;
+                handle_app_action(action, &mut app, &mut manager, &mut restart_attempts).await;
             }
             Event::Mouse(mouse) => {
                 let action = app.handle_mouse(mouse);
-                handle_app_action(
-                    action,
-                    &mut app,
-                    &mut manager,
-                    &mut restart_attempts,
-                    &event_tx,
-                )
-                .await;
+                handle_app_action(action, &mut app, &mut manager, &mut restart_attempts).await;
             }
             Event::Resize { width, height } => {
                 let _ = (width, height);
@@ -571,16 +486,20 @@ async fn main() -> Result<()> {
                 last_draw = Instant::now();
             }
         }
-        if shutdown_pending.is_some() && shutdown_dispatch_at.is_none() && !settings.no_ui {
-            shutdown_dispatch_at = Some(Instant::now() + Duration::from_millis(100));
-        }
-
-        if app.should_quit {
-            break;
+        if manager.is_shutting_down() && shutdown_started_at.is_none() {
+            shutdown_started_at = Some(Instant::now());
+            shutdown_with_active_processes = !manager.is_stopped();
         }
     }
 
     manager.shutdown_all().await;
+    while let Ok(Event::ProcessOutput { id, line, stream }) = output_rx.try_recv() {
+        if settings.no_ui {
+            output_state.handle_event(&Event::ProcessOutput { id, line, stream }, &app, &settings);
+        } else {
+            output_state.log_event(id, &line, &app, &settings);
+        }
+    }
     if let Some(term) = terminal {
         tui::restore_terminal(term)?;
     }
@@ -606,27 +525,23 @@ fn spawn_input_listener(tx: mpsc::Sender<Event>) {
     });
 }
 
-fn spawn_signal_listener(tx: mpsc::Sender<Event>) {
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = match signal(SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(_) => return,
+fn spawn_signal_listener(tx: mpsc::Sender<Event>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::spawn(async move {
+            let signal = tokio::select! {
+                _ = sigint.recv() => ProcessSignal::SigInt,
+                _ = sigterm.recv() => ProcessSignal::SigTerm,
             };
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    let _ = tx.send(Event::Shutdown { signal: ProcessSignal::SigInt }).await;
-                }
-                _ = sigterm.recv() => {
-                    let _ = tx.send(Event::Shutdown { signal: ProcessSignal::SigTerm }).await;
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+            let _ = tx.send(Event::Shutdown { signal }).await;
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
             let _ = tx
                 .send(Event::Shutdown {
                     signal: ProcessSignal::SigInt,
@@ -634,6 +549,7 @@ fn spawn_signal_listener(tx: mpsc::Sender<Event>) {
                 .await;
         }
     });
+    Ok(())
 }
 
 fn spawn_update_check(tx: mpsc::Sender<Event>) {
@@ -1272,12 +1188,11 @@ impl OutputState {
         }
     }
 
-    fn all_exited(&self) -> bool {
-        self.exited.iter().all(|v| *v)
-    }
-
     fn any_failed(&self) -> bool {
-        self.exit_codes.iter().any(|code| code.unwrap_or(1) != 0)
+        self.exit_codes
+            .iter()
+            .zip(&self.exited)
+            .any(|(code, exited)| *exited && *code != Some(0))
     }
 
     fn format_line(&self, id: usize, line: &str, app: &App, settings: &RunSettings) -> String {
@@ -1501,7 +1416,7 @@ fn handle_restart(
     app: &App,
     settings: &RunSettings,
     restart_attempts: &mut HashMap<usize, u32>,
-    event_tx: &mpsc::Sender<Event>,
+    manager: &mut Supervisor,
 ) -> Option<RestartInfo> {
     // Restart only on failure when enabled, with optional retry cap + delay.
     let should_restart = app
@@ -1520,11 +1435,7 @@ fn handle_restart(
             .unwrap_or(true)
         {
             let backoff = backoff_delay(*attempt, settings);
-            let tx = event_tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(backoff).await;
-                let _ = tx.send(Event::Restart { id }).await;
-            });
+            manager.retry_after(id, backoff);
             return Some(RestartInfo {
                 attempt: *attempt,
                 max: settings.restart_tries,
@@ -1537,92 +1448,61 @@ fn handle_restart(
     None
 }
 
-async fn handle_exit_policy(
+fn after_process_exit(
     id: usize,
     code: Option<i32>,
     app: &mut App,
     settings: &RunSettings,
     output_state: &mut OutputState,
-    manager: &mut ProcessManager,
-    result: &mut Result<()>,
+    manager: &mut Supervisor,
+    restart_attempts: &mut HashMap<usize, u32>,
 ) {
-    // Apply success/kill policies after a process exits.
-    output_state.handle_exit(id, code);
-
-    if settings.kill_others || (settings.kill_others_on_fail && code.unwrap_or(1) != 0) {
-        manager.shutdown_all().await;
-        app.should_quit = true;
-        return;
+    let success = code == Some(0);
+    if settings.kill_others
+        || (settings.kill_others_on_fail && !success)
+        || (matches!(settings.success, SuccessPolicy::First) && success)
+    {
+        manager.begin_shutdown(ProcessSignal::SigInt);
+    } else if let Some(info) = handle_restart(id, code, app, settings, restart_attempts, manager) {
+        emit_tool_message(
+            id,
+            format_restart_message(&info),
+            app,
+            settings,
+            output_state,
+        );
     }
+}
 
+fn completion_result(
+    settings: &RunSettings,
+    output: &OutputState,
+    manager: &Supervisor,
+) -> Result<()> {
+    if let Some(name) = manager.blocked_process() {
+        bail!("{name} could not start because its dependencies did not become ready");
+    }
     match settings.success {
-        SuccessPolicy::First => {
-            if code.unwrap_or(1) == 0 {
-                manager.shutdown_all().await;
-                app.should_quit = true;
-            }
+        SuccessPolicy::Last if output.last_exit.is_some_and(|(_, code)| code != Some(0)) => {
+            bail!("last process failed");
         }
-        SuccessPolicy::Last => {
-            if output_state.all_exited() {
-                if let Some((_, last)) = output_state.last_exit {
-                    if last.unwrap_or(1) != 0 {
-                        *result = Err(anyhow!("last process failed"));
-                    }
-                }
-                if settings.no_ui {
-                    app.should_quit = true;
-                }
-            }
-        }
-        SuccessPolicy::All => {
-            if output_state.all_exited() {
-                if output_state.any_failed() {
-                    *result = Err(anyhow!("one or more processes failed"));
-                }
-                if settings.no_ui {
-                    app.should_quit = true;
-                }
-            }
-        }
+        SuccessPolicy::All if output.any_failed() => bail!("one or more processes failed"),
+        _ => Ok(()),
     }
 }
 
 async fn handle_app_action(
     action: AppAction,
     app: &mut App,
-    manager: &mut ProcessManager,
+    manager: &mut Supervisor,
     restart_attempts: &mut HashMap<usize, u32>,
-    event_tx: &mpsc::Sender<Event>,
 ) {
     match action {
-        AppAction::Quit => {
-            let all_stopped = app.processes.iter().all(|process| {
-                matches!(
-                    process.status,
-                    ProcessStatus::Idle | ProcessStatus::Exited { .. } | ProcessStatus::Failed { .. }
-                )
-            });
-            if all_stopped {
-                app.should_quit = true;
-            } else {
-                app.should_quit = false;
-                let _ = event_tx
-                    .send(Event::Shutdown {
-                        signal: ProcessSignal::SigInt,
-                    })
-                    .await;
-            }
-        }
-        AppAction::Kill(id) => {
-            manager
-                .begin_shutdown_process(id, ProcessSignal::SigInt)
-                .await;
-        }
+        AppAction::Quit => manager.begin_shutdown(ProcessSignal::SigInt),
+        AppAction::Kill(id) => manager.stop(id),
         AppAction::Restart(id) => {
             restart_attempts.remove(&id);
-            if let Err(err) = manager.restart_process(id).await {
-                app.on_process_failed(id, err.to_string());
-            }
+            manager.restart(&[id]);
         }
         AppAction::RestartGroup(tag) => {
             let ids: Vec<usize> = app
@@ -1633,12 +1513,10 @@ async fn handle_app_action(
                 .map(|(id, _)| id)
                 .collect();
 
-            for id in ids {
-                restart_attempts.remove(&id);
-                if let Err(err) = manager.restart_process(id).await {
-                    app.on_process_failed(id, err.to_string());
-                }
+            for id in &ids {
+                restart_attempts.remove(id);
             }
+            manager.restart(&ids);
         }
         AppAction::Export(id) => {
             if app.processes.get(id).is_some() {
@@ -1806,45 +1684,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn success_last_keeps_tui_open_after_all_exited() {
-        let specs = vec![test_spec("a"), test_spec("b")];
-        let settings = test_settings(SuccessPolicy::Last, false);
-        let mut app = App::new(specs.clone(), settings.max_lines, settings.use_symbols, true);
-        let (event_tx, _event_rx) = mpsc::channel(4);
-        let (output_tx, _output_rx) = mpsc::channel(4);
-        let shutdown = ShutdownConfig::new(settings.shutdown_sigint_ms, settings.shutdown_sigterm_ms);
-        let mut manager = ProcessManager::new(specs, event_tx, output_tx, shutdown, false);
-        let mut output_state = OutputState::new(&app.processes, &settings);
-        let mut result = Ok(());
+    async fn last_and_all_success_policies_leave_the_supervisor_running() {
+        for success in [SuccessPolicy::Last, SuccessPolicy::All] {
+            let specs = vec![test_spec("a"), test_spec("b")];
+            let settings = test_settings(success, false);
+            let mut app = App::new(
+                specs.clone(),
+                settings.max_lines,
+                settings.use_symbols,
+                true,
+            );
+            let (event_tx, _event_rx) = mpsc::channel(4);
+            let (output_tx, _output_rx) = mpsc::channel(4);
+            let mut manager =
+                Supervisor::new(specs, event_tx, output_tx, ShutdownConfig::new(0, 0), false)
+                    .unwrap();
+            let mut output_state = OutputState::new(&app.processes, &settings);
+            let mut restart_attempts = HashMap::new();
 
-        handle_exit_policy(0, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        handle_exit_policy(1, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn success_all_keeps_tui_open_after_all_exited() {
-        let specs = vec![test_spec("a"), test_spec("b")];
-        let settings = test_settings(SuccessPolicy::All, false);
-        let mut app = App::new(specs.clone(), settings.max_lines, settings.use_symbols, true);
-        let (event_tx, _event_rx) = mpsc::channel(4);
-        let (output_tx, _output_rx) = mpsc::channel(4);
-        let shutdown = ShutdownConfig::new(settings.shutdown_sigint_ms, settings.shutdown_sigterm_ms);
-        let mut manager = ProcessManager::new(specs, event_tx, output_tx, shutdown, false);
-        let mut output_state = OutputState::new(&app.processes, &settings);
-        let mut result = Ok(());
-
-        handle_exit_policy(0, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        handle_exit_policy(1, Some(0), &mut app, &settings, &mut output_state, &mut manager, &mut result)
-            .await;
-        assert!(!app.should_quit);
-        assert!(result.is_ok());
+            for id in 0..2 {
+                after_process_exit(
+                    id,
+                    Some(0),
+                    &mut app,
+                    &settings,
+                    &mut output_state,
+                    &mut manager,
+                    &mut restart_attempts,
+                );
+                assert!(!manager.is_shutting_down());
+            }
+        }
     }
 
     #[test]

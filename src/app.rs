@@ -54,8 +54,6 @@ pub struct App {
     pub filter_query: Option<String>,
     /// Whether JSON formatting is enabled.
     pub json_formatting: bool,
-    /// Flag indicating if the application should exit.
-    pub should_quit: bool,
     /// Height of the log view area (for scrolling calculations).
     pub log_view_height: usize,
     /// Width of the process list area (for mouse clicks).
@@ -163,7 +161,6 @@ impl App {
             search_index: 0,
             filter_query: None,
             json_formatting: false,
-            should_quit: false,
             log_view_height: 0,
             process_list_width: 0,
             timeline_view: false,
@@ -437,10 +434,7 @@ impl App {
 
     fn handle_normal_input(&mut self, key: KeyEvent) -> AppAction {
         match key.code {
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-                AppAction::Quit
-            }
+            KeyCode::Char('q') => AppAction::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 AppAction::CopySelection
             }

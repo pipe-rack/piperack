@@ -78,6 +78,14 @@ watch_ignore_gitignore = true
 watch_debounce_ms = 500
 ```
 
+### Dependency Order
+
+Use `depends_on` to name the services that must be ready before a process starts, including before its `pre_cmd` runs. Each name must match a configured process. Piperack reports unknown names and dependency cycles before starting any commands.
+
+If a process has no readiness check, it is ready when it starts. A process that reaches readiness and exits successfully can still satisfy its dependents. This lets a one-off command such as a database migration use a readiness check and then exit. A failed dependency blocks new starts that require it. Unrelated processes can still start, unless a global exit policy calls for shutdown. When no process can make further progress, `--no-ui` reports a process that could not start and exits with an error.
+
+See [Shutdown and restarts](usage.md#shutdown-and-restarts) for stop ordering.
+
 ### Readiness Checks
 
 Define how Piperack knows a process is "ready" (for `depends_on`).

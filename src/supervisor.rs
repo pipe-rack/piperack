@@ -1,0 +1,627 @@
+//! Owns child processes and schedules their startup and shutdown.
+
+mod graph;
+mod io;
+
+use std::collections::VecDeque;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use regex::Regex;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::config::ReadinessCheck;
+use crate::events::{Event, ProcessSignal};
+use crate::output::StreamKind;
+use crate::process::ProcessSpec;
+
+use graph::Dependencies;
+use io::{check_tcp_readiness, force_kill, group_has_live_processes, read_stream, send_os_signal};
+
+pub struct Supervisor {
+    processes: Vec<ManagedProcess>,
+    dependencies: Dependencies,
+    notices: VecDeque<Event>,
+    event_tx: mpsc::Sender<Event>,
+    output_tx: mpsc::Sender<Event>,
+    shutdown: ShutdownConfig,
+    shutting_down: bool,
+    lossy_output: bool,
+}
+
+struct ManagedProcess {
+    spec: ProcessSpec,
+    run: Option<Run>,
+    generation: u64,
+    ready: bool,
+    pending: bool,
+    pre_completed: bool,
+    retry_at: Option<Instant>,
+    waiting_on: Vec<usize>,
+    stop: Option<StopRequest>,
+}
+
+struct Run {
+    phase: Phase,
+    child: Child,
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    readiness_task: Option<JoinHandle<()>>,
+    shutdown: Option<ShutdownStage>,
+    exit: Option<std::io::Result<ExitStatus>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    PreCommand,
+    Main,
+}
+
+#[derive(Clone, Copy)]
+struct StopRequest {
+    signal: ProcessSignal,
+    restart: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownConfig {
+    sigint: Duration,
+    sigterm: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownStage {
+    Interrupt(Instant),
+    Terminate(Instant),
+    Kill,
+}
+
+impl ShutdownConfig {
+    pub fn new(sigint_ms: u64, sigterm_ms: u64) -> Self {
+        Self {
+            sigint: Duration::from_millis(sigint_ms),
+            sigterm: Duration::from_millis(sigterm_ms),
+        }
+    }
+
+    fn next_stage(
+        self,
+        initial: ProcessSignal,
+        current: Option<ShutdownStage>,
+        now: Instant,
+    ) -> Option<ShutdownStage> {
+        use ShutdownStage::{Interrupt, Kill, Terminate};
+
+        let stage = match current {
+            None if initial == ProcessSignal::SigInt && !self.sigint.is_zero() => {
+                Interrupt(now + self.sigint)
+            }
+            None if !self.sigterm.is_zero() => Terminate(now + self.sigterm),
+            None if !self.sigint.is_zero() => Interrupt(now + self.sigint),
+            Some(Kill) => return None,
+            Some(Interrupt(deadline) | Terminate(deadline)) if now < deadline => return None,
+            Some(Interrupt(_)) if initial == ProcessSignal::SigInt && !self.sigterm.is_zero() => {
+                Terminate(now + self.sigterm)
+            }
+            _ => Kill,
+        };
+        Some(stage)
+    }
+}
+
+impl ShutdownStage {
+    fn signal(self) -> Option<ProcessSignal> {
+        match self {
+            Self::Interrupt(_) => Some(ProcessSignal::SigInt),
+            Self::Terminate(_) => Some(ProcessSignal::SigTerm),
+            Self::Kill => None,
+        }
+    }
+}
+
+impl Supervisor {
+    pub fn new(
+        specs: Vec<ProcessSpec>,
+        event_tx: mpsc::Sender<Event>,
+        output_tx: mpsc::Sender<Event>,
+        shutdown: ShutdownConfig,
+        lossy_output: bool,
+    ) -> Result<Self> {
+        let dependencies = Dependencies::new(&specs)?;
+        let processes = specs
+            .into_iter()
+            .map(|spec| ManagedProcess {
+                spec,
+                run: None,
+                generation: 0,
+                ready: false,
+                pending: true,
+                pre_completed: false,
+                retry_at: None,
+                waiting_on: Vec::new(),
+                stop: None,
+            })
+            .collect();
+        Ok(Self {
+            processes,
+            dependencies,
+            notices: VecDeque::new(),
+            event_tx,
+            output_tx,
+            shutdown,
+            shutting_down: false,
+            lossy_output,
+        })
+    }
+
+    pub fn next_notice(&mut self) -> Option<Event> {
+        self.notices.pop_front()
+    }
+
+    pub fn has_notices(&self) -> bool {
+        !self.notices.is_empty()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.processes.iter().all(|process| process.run.is_none())
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.is_stopped()
+            && self
+                .processes
+                .iter()
+                .all(|process| process.retry_at.is_none())
+            && !self.processes.iter().enumerate().any(|(id, process)| {
+                process.pending
+                    && self.dependencies.upstream[id]
+                        .iter()
+                        .all(|&dep| self.processes[dep].ready)
+            })
+    }
+
+    pub fn blocked_process(&self) -> Option<&str> {
+        self.processes
+            .iter()
+            .find(|process| process.pending)
+            .map(|process| process.spec.name.as_str())
+    }
+
+    pub fn poll(&mut self) {
+        for id in 0..self.processes.len() {
+            self.poll_exit(id);
+        }
+        self.advance_shutdowns();
+
+        // Let the application apply its exit policy before scheduling another launch.
+        if self.notices.is_empty() && !self.shutting_down {
+            self.start_pending();
+        }
+    }
+
+    fn start_pending(&mut self) {
+        if self
+            .processes
+            .iter()
+            .any(|p| p.stop.is_some_and(|stop| stop.restart))
+        {
+            return;
+        }
+
+        for position in 0..self.dependencies.startup_order.len() {
+            let id = self.dependencies.startup_order[position];
+            let process = &mut self.processes[id];
+            if !process.pending
+                || process.run.is_some()
+                || process.retry_at.is_some_and(|when| Instant::now() < when)
+            {
+                continue;
+            }
+
+            process.retry_at = None;
+
+            // Refresh immediate dependencies before acting on their readiness.
+            for index in 0..self.dependencies.upstream[id].len() {
+                let dependency = self.dependencies.upstream[id][index];
+                let was_active = self.processes[dependency].run.is_some();
+                self.poll_exit(dependency);
+                if was_active && self.processes[dependency].run.is_none() {
+                    return;
+                }
+            }
+
+            let missing: Vec<_> = self.dependencies.upstream[id]
+                .iter()
+                .copied()
+                .filter(|&dep| !self.processes[dep].ready)
+                .collect();
+            let process = &mut self.processes[id];
+            if missing.is_empty() {
+                process.waiting_on.clear();
+                process.retry_at = None;
+                process.pending = false;
+                if !process.pre_completed {
+                    process.generation += 1;
+                    self.notices.push_back(Event::ProcessStarting { id });
+                }
+                if let Err(error) = self.start(id) {
+                    self.fail(id, error.to_string());
+                    return;
+                }
+            } else if process.waiting_on != missing {
+                let deps = missing
+                    .iter()
+                    .map(|&dep| self.processes[dep].spec.name.clone())
+                    .collect();
+                self.processes[id].waiting_on = missing;
+                self.notices.push_back(Event::ProcessWaiting { id, deps });
+            }
+        }
+    }
+
+    fn start(&mut self, id: usize) -> Result<()> {
+        let process = &self.processes[id];
+        let spec = &process.spec;
+        let pre = if process.pre_completed {
+            None
+        } else {
+            spec.pre_cmd
+                .as_deref()
+                .map(shell_words::split)
+                .transpose()
+                .context("failed to parse pre_cmd")?
+                .filter(|parts| !parts.is_empty())
+        };
+        let (phase, mut command) = match pre {
+            Some(parts) => {
+                let mut command = Command::new(&parts[0]);
+                command.args(&parts[1..]).stdin(Stdio::null());
+                (Phase::PreCommand, command)
+            }
+            None => {
+                let mut command = Command::new(&spec.cmd);
+                command.args(&spec.args).stdin(Stdio::piped());
+                (Phase::Main, command)
+            }
+        };
+        if let Some(cwd) = &spec.cwd {
+            command.current_dir(cwd);
+        }
+        command.envs(&spec.env);
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+
+        let mut child = command.spawn().with_context(|| {
+            if phase == Phase::PreCommand {
+                "failed to spawn pre_cmd".to_string()
+            } else {
+                format!("failed to spawn {}", spec.cmd)
+            }
+        })?;
+        let pid = child.id().expect("spawned child has a pid");
+        let generation = process.generation;
+        let prefix = if phase == Phase::PreCommand {
+            "[pre] "
+        } else {
+            ""
+        };
+        let readiness_regex = match (&spec.ready_check, phase) {
+            (Some(ReadinessCheck::Log(pattern)), Phase::Main) => Regex::new(pattern).ok(),
+            _ => None,
+        };
+        let reader_options = io::OutputReader {
+            id,
+            generation,
+            prefix,
+            output: self.output_tx.clone(),
+            events: self.event_tx.clone(),
+            readiness_regex,
+            lossy: self.lossy_output,
+        };
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(read_stream(
+                StreamKind::Stdout,
+                stdout,
+                reader_options.clone(),
+            ));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(read_stream(StreamKind::Stderr, stderr, reader_options));
+        }
+
+        let readiness_task = if phase == Phase::Main {
+            self.notices.push_back(Event::ProcessStarted { id, pid });
+            let tx = self.event_tx.clone();
+            match spec.ready_check {
+                Some(ReadinessCheck::Delay(ms)) => Some(tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    let _ = tx.send(Event::ReadinessPassed { id, generation }).await;
+                })),
+                Some(ReadinessCheck::Tcp(port)) => {
+                    Some(tokio::spawn(check_tcp_readiness(id, generation, port, tx)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let no_check = phase == Phase::Main && spec.ready_check.is_none();
+        let stdin = child.stdin.take();
+        self.processes[id].pre_completed = false;
+        self.processes[id].run = Some(Run {
+            phase,
+            child,
+            pid,
+            stdin,
+            readiness_task,
+            shutdown: None,
+            exit: None,
+        });
+        if no_check {
+            self.set_ready(id);
+        }
+        Ok(())
+    }
+
+    pub fn mark_ready(&mut self, id: usize, generation: u64) {
+        let from_log = matches!(
+            self.processes[id].spec.ready_check,
+            Some(ReadinessCheck::Log(_))
+        );
+        if !from_log {
+            self.poll_exit(id);
+        }
+        let process = &self.processes[id];
+        if process.generation == generation
+            && process.stop.is_none()
+            && process
+                .run
+                .as_ref()
+                .is_some_and(|run| run.phase == Phase::Main && run.exit.is_none())
+        {
+            self.set_ready(id);
+        }
+        // A matching log proves the run reached readiness, even if it just exited cleanly.
+        if from_log {
+            self.poll_exit(id);
+        }
+    }
+
+    fn set_ready(&mut self, id: usize) {
+        if !self.processes[id].ready {
+            self.processes[id].ready = true;
+            self.notices.push_back(Event::ProcessReady { id });
+        }
+    }
+
+    pub fn retry_after(&mut self, id: usize, delay: Duration) {
+        let process = &mut self.processes[id];
+        process.pending = true;
+        process.retry_at = Some(Instant::now() + delay);
+    }
+
+    pub fn restart_if_started(&mut self, id: usize) -> bool {
+        if self.shutting_down || self.processes[id].generation == 0 {
+            return false;
+        }
+        self.restart(&[id]);
+        true
+    }
+
+    pub fn restart(&mut self, ids: &[usize]) {
+        if !self.shutting_down {
+            for &id in ids {
+                self.request_stop(id, ProcessSignal::SigInt, true);
+            }
+        }
+    }
+
+    pub fn stop(&mut self, id: usize) {
+        self.request_stop(id, ProcessSignal::SigInt, false);
+    }
+
+    pub fn begin_shutdown(&mut self, signal: ProcessSignal) {
+        if !self.shutting_down {
+            self.shutting_down = true;
+            for id in 0..self.processes.len() {
+                self.request_stop(id, signal, false);
+            }
+        }
+    }
+
+    fn request_stop(&mut self, id: usize, signal: ProcessSignal, restart: bool) {
+        let process = &mut self.processes[id];
+        process.ready = false;
+        process.retry_at = None;
+        process.pre_completed = false;
+        process.waiting_on.clear();
+        process.pending = restart && process.run.is_none();
+        process.stop = process
+            .run
+            .as_ref()
+            .map(|_| StopRequest { signal, restart });
+    }
+
+    fn poll_exit(&mut self, id: usize) {
+        let process = &mut self.processes[id];
+        let Some(run) = &mut process.run else { return };
+        if run.exit.is_none() {
+            let status = match run.child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(status)) => Ok(status),
+                Err(error) => Err(error),
+            };
+            if let Some(task) = run.readiness_task.take() {
+                task.abort();
+            }
+            // The leader can exit while commands it launched are still in the group.
+            force_kill(&mut run.child, run.pid);
+            process.ready &= status.as_ref().is_ok_and(|status| status.success());
+            run.exit = Some(status);
+        }
+        if group_has_live_processes(run.pid) {
+            return;
+        }
+        let mut run = process.run.take().unwrap();
+        let status = run.exit.take().unwrap();
+
+        if let Some(stop) = process.stop.take() {
+            process.pending = stop.restart;
+            self.notices.push_back(Event::ProcessExited {
+                id,
+                code: status.ok().and_then(|status| status.code()),
+                requested: true,
+            });
+            return;
+        }
+
+        match (run.phase, status) {
+            (Phase::PreCommand, Ok(status)) if status.success() => {
+                process.pending = true;
+                process.pre_completed = true;
+            }
+            (Phase::PreCommand, Ok(status)) => self.fail(id, format!("pre_cmd exited {status}")),
+            (Phase::Main, Ok(status)) => {
+                self.notices.push_back(Event::ProcessExited {
+                    id,
+                    code: status.code(),
+                    requested: false,
+                });
+            }
+            (_, Err(error)) => self.fail(id, error.to_string()),
+        }
+    }
+
+    fn fail(&mut self, id: usize, error: String) {
+        let process = &mut self.processes[id];
+        process.ready = false;
+        process.pending = false;
+        process.pre_completed = false;
+        process.waiting_on.clear();
+        self.notices.push_back(Event::ProcessFailed { id, error });
+    }
+
+    fn advance_shutdowns(&mut self) {
+        let now = Instant::now();
+        let mut has_stopping_dependents = vec![false; self.processes.len()];
+        for &id in self.dependencies.startup_order.iter().rev() {
+            let process = &mut self.processes[id];
+            let stopping = process.stop.is_some();
+            if has_stopping_dependents[id] || stopping {
+                for &dep in &self.dependencies.upstream[id] {
+                    has_stopping_dependents[dep] = true;
+                }
+            }
+            let (Some(stop), Some(run)) = (process.stop, &mut process.run) else {
+                continue;
+            };
+            if run.exit.is_some() || has_stopping_dependents[id] {
+                continue;
+            }
+
+            let Some(stage) = self.shutdown.next_stage(stop.signal, run.shutdown, now) else {
+                continue;
+            };
+
+            run.shutdown = Some(stage);
+            if let Some(signal) = stage.signal() {
+                send_os_signal(run.pid, signal);
+                self.notices.push_back(Event::ProcessSignal { id, signal });
+            } else {
+                force_kill(&mut run.child, run.pid);
+            }
+        }
+    }
+
+    pub async fn shutdown_all(&mut self) {
+        self.begin_shutdown(ProcessSignal::SigInt);
+        while !self.is_stopped() {
+            self.poll();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn send_input_text(&mut self, id: usize, text: String) -> Result<()> {
+        self.send_input_bytes(id, text.as_bytes()).await?;
+        self.send_input_bytes(id, b"\n").await
+    }
+
+    pub async fn send_input_bytes(&mut self, id: usize, bytes: &[u8]) -> Result<()> {
+        if let Some(stdin) = self.processes[id]
+            .run
+            .as_mut()
+            .and_then(|run| run.stdin.as_mut())
+        {
+            stdin.write_all(bytes).await?;
+            stdin.flush().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_input_bytes_to_all(&mut self, bytes: &[u8]) {
+        for id in 0..self.processes.len() {
+            let _ = self.send_input_bytes(id, bytes).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_stage_prefers_sigint_then_sigterm() {
+        let config = ShutdownConfig::new(800, 500);
+        let now = Instant::now();
+        let signal = ProcessSignal::SigInt;
+        let interrupt = ShutdownStage::Interrupt(now + Duration::from_millis(800));
+        assert_eq!(config.next_stage(signal, None, now), Some(interrupt));
+        assert_eq!(config.next_stage(signal, Some(interrupt), now), None);
+
+        let after_interrupt = now + Duration::from_millis(800);
+        let terminate = ShutdownStage::Terminate(after_interrupt + Duration::from_millis(500));
+        assert_eq!(
+            config.next_stage(signal, Some(interrupt), after_interrupt),
+            Some(terminate)
+        );
+        assert_eq!(
+            config.next_stage(signal, Some(terminate), now + Duration::from_millis(1300)),
+            Some(ShutdownStage::Kill)
+        );
+    }
+
+    #[test]
+    fn shutdown_stage_falls_back_when_sigint_disabled() {
+        let config = ShutdownConfig::new(0, 500);
+        let now = Instant::now();
+        assert_eq!(
+            config.next_stage(ProcessSignal::SigInt, None, now),
+            Some(ShutdownStage::Terminate(now + Duration::from_millis(500))),
+        );
+    }
+
+    #[test]
+    fn shutdown_stage_handles_all_disabled() {
+        let now = Instant::now();
+        assert_eq!(
+            ShutdownConfig::new(0, 0).next_stage(ProcessSignal::SigInt, None, now),
+            Some(ShutdownStage::Kill),
+        );
+    }
+}

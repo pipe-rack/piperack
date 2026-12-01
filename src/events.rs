@@ -33,6 +33,8 @@ pub enum Event {
     ProcessStarted { id: usize, pid: u32 },
     /// A process has passed its readiness check.
     ProcessReady { id: usize },
+    /// A readiness check completed for a specific launch.
+    ReadinessPassed { id: usize, generation: u64 },
     /// A process is waiting on its dependencies to become ready.
     ProcessWaiting { id: usize, deps: Vec<String> },
     /// A line of output (stdout or stderr) was received from a process.
@@ -42,7 +44,11 @@ pub enum Event {
         stream: StreamKind,
     },
     /// A process exited with an optional exit code (None usually implies signal termination).
-    ProcessExited { id: usize, code: Option<i32> },
+    ProcessExited {
+        id: usize,
+        code: Option<i32>,
+        requested: bool,
+    },
     /// A process failed to start or encountered an error.
     ProcessFailed { id: usize, error: String },
     /// A signal was sent to a process.
