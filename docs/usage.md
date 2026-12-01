@@ -45,9 +45,11 @@ piperack --names "api,web" "cargo run" "npm start"
 | `--output <mode>` | Output mode for `--no-ui`: `combined`, `grouped`, `raw`. |
 | `--success <policy>` | Exit policy: `first`, `last`, `all`. |
 | `--kill-others` | Kill all processes if one exits. |
-| `--kill-others-on-fail` | Kill all processes if one fails. |
+| `--kill-others-on-fail` | Stop the other processes and exit with an error if one fails. |
 | `--restart-tries <n>` | Max restart attempts for `restart_on_fail`. |
 | `--restart-delay-ms <ms>` | Delay before restarting (ms). |
+| `--shutdown-sigint-ms <ms>` | Wait after SIGINT before escalating. |
+| `--shutdown-sigterm-ms <ms>` | Wait after SIGTERM before force-killing. |
 | `--no-input` | Disable input forwarding. |
 | `--log-file <tpl>` | Log file template (e.g. `logs/{name}.log`). |
 
@@ -96,7 +98,7 @@ For quickly running multiple commands, you can use aligned lists.
 
 **Example:**
 ```bash
-piperack --names "api,web" --cwd "./api" "./web" "cargo run" "npm start"
+piperack --names "api,web" --cwd "./api" --cwd "./web" "cargo run" "npm start"
 ```
 
 ## Shutdown and restarts

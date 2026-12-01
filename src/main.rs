@@ -167,7 +167,7 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(inline_cli_args(std::env::args_os().collect()));
     if let Some(command) = &cli.command {
         match command {
             Commands::Help => {
@@ -311,6 +311,12 @@ async fn run() -> Result<()> {
                     &mut app, &settings, &mut output_state,
                 );
             }
+            Event::DependenciesRecovered { id } => {
+                emit_tool_message(
+                    id, "dependencies recovered; restarting".to_string(),
+                    &mut app, &settings, &mut output_state,
+                );
+            }
             Event::ProcessWaiting { id, deps } => {
                 let name = app
                     .processes
@@ -376,7 +382,7 @@ async fn run() -> Result<()> {
                 emit_tool_message(id, line, &mut app, &settings, &mut output_state);
                 output_state.handle_exit(id, if requested { Some(0) } else { code });
                 if !shutdown_in_progress && !requested {
-                    after_process_exit(
+                    if let Some(error) = after_process_exit(
                         id,
                         code,
                         &mut app,
@@ -384,7 +390,9 @@ async fn run() -> Result<()> {
                         &mut output_state,
                         &mut manager,
                         &mut restart_attempts,
-                    );
+                    ) {
+                        result = Err(error);
+                    }
                 }
             }
             Event::ProcessFailed { id, error } => {
@@ -413,7 +421,7 @@ async fn run() -> Result<()> {
                 );
                 output_state.handle_exit(id, Some(1));
                 if !shutdown_in_progress {
-                    after_process_exit(
+                    if let Some(error) = after_process_exit(
                         id,
                         Some(1),
                         &mut app,
@@ -421,7 +429,9 @@ async fn run() -> Result<()> {
                         &mut output_state,
                         &mut manager,
                         &mut restart_attempts,
-                    );
+                    ) {
+                        result = Err(error);
+                    }
                 }
             }
             Event::ProcessSignal { id, signal } => {
@@ -523,6 +533,17 @@ async fn run() -> Result<()> {
         tui::restore_terminal(term)?;
     }
     result
+}
+
+// Clap parses global options before the first inline process. Preserve the explicit
+// delimiter form while also accepting the documented syntax without it.
+fn inline_cli_args(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if let Some(position) = args.iter().position(|arg| arg == "--name" || arg == "--") {
+        if args[position] == "--name" {
+            args.insert(position, "--".into());
+        }
+    }
+    args
 }
 
 fn spawn_input_listener(tx: mpsc::Sender<Event>) {
@@ -679,6 +700,7 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
         restart_on_fail: config.restart_on_fail.unwrap_or(false),
         fail_on_zero: config.fail_on_zero.unwrap_or(false),
         restart_ignores_deps: config.restart_ignores_deps.unwrap_or(false),
+        restart_with_deps: config.restart_with_deps.unwrap_or(false),
         follow: config.follow.unwrap_or(true),
         pre_cmd: config.pre_cmd,
         watch_paths: config.watch.unwrap_or_default(),
@@ -823,6 +845,7 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: boo
             restart_on_fail: restart_on_fail_local,
             fail_on_zero: fail_on_zero_local,
             restart_ignores_deps: restart_ignores_deps_local,
+            restart_with_deps: false,
             follow,
             pre_cmd,
             watch_paths,
@@ -1101,6 +1124,7 @@ fn parse_named_commands(cli: &Cli) -> Result<Vec<ProcessSpec>> {
             restart_on_fail: cli.restart_on_fail,
             fail_on_zero: cli.fail_on_zero,
             restart_ignores_deps: cli.restart_ignores_deps,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: pre_cmds.get(idx).cloned().unwrap_or(None),
             watch_paths: Vec::new(),
@@ -1485,13 +1509,16 @@ fn after_process_exit(
     output_state: &mut OutputState,
     manager: &mut Supervisor,
     restart_attempts: &mut HashMap<usize, u32>,
-) {
+) -> Option<anyhow::Error> {
     let success = code == Some(0);
     if settings.kill_others
         || (settings.kill_others_on_fail && !success)
         || (matches!(settings.success, SuccessPolicy::First) && success)
     {
         manager.begin_shutdown(ProcessSignal::SigInt);
+        if settings.kill_others_on_fail && !success {
+            return Some(anyhow!("{} failed", app.processes[id].spec.name));
+        }
     } else if let Some(info) = handle_restart(id, code, app, settings, restart_attempts, manager) {
         emit_tool_message(
             id,
@@ -1501,6 +1528,7 @@ fn after_process_exit(
             output_state,
         );
     }
+    None
 }
 
 fn completion_result(
@@ -1679,6 +1707,7 @@ mod tests {
             restart_on_fail: false,
             fail_on_zero: false,
             restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),
@@ -1734,7 +1763,7 @@ mod tests {
             let mut restart_attempts = HashMap::new();
 
             for id in 0..2 {
-                after_process_exit(
+                let outcome = after_process_exit(
                     id,
                     Some(0),
                     &mut app,
@@ -1743,6 +1772,7 @@ mod tests {
                     &mut manager,
                     &mut restart_attempts,
                 );
+                assert!(outcome.is_none());
                 assert!(!manager.is_shutting_down());
             }
         }
@@ -1760,6 +1790,7 @@ mod tests {
             restart_on_fail: false,
             fail_on_zero: false,
             restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),

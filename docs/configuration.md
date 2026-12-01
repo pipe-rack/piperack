@@ -26,11 +26,11 @@ These options control the overall behavior of Piperack.
 | :--- | :--- | :--- | :--- |
 | `max_lines` | `integer` | `10000` | Maximum number of log lines to keep in memory per process. |
 | `symbols` | `boolean` | `true` | Use Unicode symbols in the TUI. |
-| `raw` | `boolean` | `false` | Disable TUI and print raw output (useful for CI). |
-| `prefix` | `string` | `[{name}]` | Template for log prefixes in raw mode. |
-| `prefix_colors` | `boolean` | `false` | Colorize prefixes in raw mode. |
-| `timestamp` | `boolean` | `false` | Add timestamps to logs in raw mode. |
-| `output` | `string` | `"combined"` | Output mode for raw execution: `combined`, `grouped`, `raw`. |
+| `raw` | `boolean` | `false` | Print unprefixed output with `--no-ui`. |
+| `prefix` | `string` | `[{name}]` | Template for log prefixes in non-TUI mode. |
+| `prefix_colors` | `boolean` | `false` | Colorize prefixes in non-TUI mode. |
+| `timestamp` | `boolean` | `false` | Add timestamps to logs in non-TUI mode. |
+| `output` | `string` | `"combined"` | Output mode for non-TUI runs: `combined`, `grouped`, `raw`. |
 | `success` | `string` | `"last"` | Exit policy: `first` (exit on first success), `last` (wait for all, fail if last fails), `all` (wait for all). |
 | `kill_others` | `boolean` | `false` | If one process exits, kill all others. |
 | `kill_others_on_fail` | `boolean` | `false` | If one process fails (non-zero exit), kill all others. |
@@ -61,6 +61,7 @@ cmd = "cargo run"
 | `restart_on_fail` | `boolean` | Restart the process if it exits with a non-zero code. |
 | `fail_on_zero` | `boolean` | `false` | Count a natural exit with code zero as a failure. |
 | `restart_ignores_deps` | `boolean` | `false` | Allow manual and watch-triggered restarts with unavailable dependencies outside the restart group. |
+| `restart_with_deps` | `boolean` | `false` | Restart this service once its failed dependencies are ready again. |
 | `follow` | `boolean` | Automatically follow logs when selected (default: `true`). |
 | `pre_cmd` | `string` | Command to run *before* starting the main command. |
 | `depends_on` | `list` | List of process names that must be ready before this one starts. |
@@ -74,7 +75,7 @@ Piperack can restart processes when files change.
 [[process]]
 name = "server"
 cmd = "go run main.go"
-watch = ["*.go", "templates/"]
+watch = ["main.go", "templates/"]
 watch_ignore = ["*_test.go"]
 watch_ignore_gitignore = true
 watch_debounce_ms = 500

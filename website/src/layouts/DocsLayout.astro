@@ -1,0 +1,163 @@
+---
+import { docs, pathFor } from '../docs';
+const { title, current, landing = false } = Astro.props;
+const repository = 'https://github.com/pipe-rack/piperack';
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <meta name="description" content="Run and supervise the services your project depends on with Piperack." />
+    <title>{title} · Piperack</title>
+    <script is:inline>
+      try {
+        const theme = localStorage.getItem('piperack-theme');
+        if (theme) document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="top">
+      <div class="top-inner">
+        <a class="brand" href={pathFor()}><span aria-hidden="true">▤</span> Piperack</a>
+        <div class="tools">
+          <button type="button" id="open-search">Search docs <kbd>/</kbd></button>
+          <button type="button" id="theme" aria-label="Toggle color theme">◐</button>
+          <a class="repo" href={repository}>GitHub</a>
+        </div>
+      </div>
+    </header>
+    <div class:list={['frame', { landing }]}>
+      {!landing && (
+        <nav class="sidebar" aria-label="Documentation">
+          {docs.map((doc) => <a href={pathFor(doc.slug)} aria-current={doc.slug === current ? 'page' : undefined}>{doc.title}</a>)}
+        </nav>
+      )}
+      <main id="content"><slot /></main>
+    </div>
+    <dialog id="search" data-index={pathFor('search-index').replace(/\/$/, '') + '.json'}>
+      <form method="dialog"><button aria-label="Close search">×</button></form>
+      <label for="query">Search documentation</label>
+      <input id="query" type="search" autocomplete="off" />
+      <div id="matches" aria-live="polite"></div>
+    </dialog>
+  </body>
+</html>
+
+<script>
+  const dialog = document.querySelector<HTMLDialogElement>('#search')!;
+  const query = document.querySelector<HTMLInputElement>('#query')!;
+  const matches = document.querySelector('#matches')!;
+  let entries: { title: string; url: string; source: string }[] | undefined;
+  let request: Promise<void> | undefined;
+
+  function render() {
+    const keywords = query.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    matches.replaceChildren();
+    if (!entries || !keywords.length) return;
+    const results = entries.filter(({ title, source }) =>
+      keywords.every((word) => (title + ' ' + source).toLowerCase().includes(word)),
+    );
+    for (const { title, url } of results) {
+      const link = document.createElement('a');
+      link.href = url;
+      link.textContent = title;
+      matches.append(link);
+    }
+    if (!results.length) matches.textContent = 'No matching pages.';
+  }
+
+  function open() {
+    if (!dialog.open) dialog.showModal();
+    query.focus();
+    request ??= fetch(dialog.dataset.index!)
+      .then((response) => {
+        if (!response.ok) throw new Error('Search index unavailable');
+        return response.json();
+      })
+      .then((data) => { entries = data; render(); })
+      .catch(() => { request = undefined; matches.textContent = 'Search is unavailable.'; });
+  }
+
+  document.querySelector('#open-search')?.addEventListener('click', open);
+  query.addEventListener('input', render);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === '/' && !dialog.open && !(event.target instanceof HTMLElement &&
+      (event.target.matches('input, textarea') || event.target.isContentEditable))) {
+      event.preventDefault();
+      open();
+    }
+  });
+
+  document.querySelector('#theme')?.addEventListener('click', () => {
+    const root = document.documentElement;
+    const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme = dark ? 'light' : 'dark';
+    try { localStorage.setItem('piperack-theme', root.dataset.theme); } catch {}
+  });
+</script>
+
+<style is:global>
+  :root {
+    color-scheme: light;
+    --bg: #f5f7fa; --surface: #fff; --text: #131e2b; --muted: #516174;
+    --line: #c8d3df; --accent: #075b61; --accent-text: #fff;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    font-family: system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #101822; --surface: #172432; --text: #edf5ff; --muted: #a8bbcf;
+      --line: #35465a; --accent: #77dfcf; --accent-text: #10231e;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #101822; --surface: #172432; --text: #edf5ff; --muted: #a8bbcf;
+    --line: #35465a; --accent: #77dfcf; --accent-text: #10231e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--text); background: var(--bg); line-height: 1.6; }
+  a { color: var(--accent); text-underline-offset: .2em; }
+  .skip { position: fixed; inset: .5rem auto auto .5rem; z-index: 2; transform: translateY(-200%); background: var(--surface); padding: .5rem 1rem; }
+  .skip:focus { transform: none; }
+  .top { border-bottom: 1px solid var(--line); background: var(--surface); }
+  .top-inner, .frame { margin: auto; max-width: 76rem; padding-inline: clamp(1rem, 4vw, 3rem); }
+  .top-inner { display: flex; align-items: center; justify-content: space-between; min-height: 4.5rem; gap: .75rem; }
+  .brand { color: var(--text); font-family: var(--mono); font-size: 1.15rem; font-weight: 700; text-decoration: none; }
+  .brand span { color: var(--accent); }
+  .tools { display: flex; align-items: center; gap: clamp(.45rem, 2vw, 1rem); }
+  button, input { font: inherit; }
+  button { cursor: pointer; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: .35rem; padding: .3rem .65rem; }
+  button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  kbd { padding-inline: .25rem; color: var(--muted); }
+  .frame { display: grid; gap: clamp(1rem, 6vw, 5rem); grid-template-columns: 13rem minmax(0, 1fr); align-items: start; }
+  .frame.landing { display: block; }
+  .sidebar { display: grid; gap: .2rem; padding-block: 2.4rem; }
+  .sidebar a { text-decoration: none; color: var(--muted); padding: .3rem .65rem; border-inline-start: 2px solid transparent; }
+  .sidebar a[aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+  main { min-width: 0; padding-block: clamp(2rem, 6vw, 5rem); }
+  article { max-width: 53rem; }
+  h1, h2, h3 { line-height: 1.14; letter-spacing: -.025em; }
+  h1 { margin-top: 0; font-size: clamp(2.25rem, 6vw, 4.5rem); }
+  article h2 { margin-top: 2.2rem; }
+  pre { overflow: auto; padding: 1rem; border: 1px solid var(--line); border-radius: .4rem; }
+  code { font-family: var(--mono); font-size: .92em; }
+  table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+  td, th { border: 1px solid var(--line); text-align: left; padding: .45rem .6rem; }
+  dialog { border: 1px solid var(--line); border-radius: .6rem; background: var(--surface); color: var(--text); width: min(35rem, 90vw); padding: 1.4rem; }
+  dialog::backdrop { background: #09151bc4; }
+  dialog form { float: right; }
+  dialog label { display: block; font-weight: 650; }
+  dialog input { width: 100%; margin-block: .75rem; padding: .5rem; }
+  #matches a { display: block; padding-block: .35rem; }
+  @media (max-width: 730px) {
+    .frame { display: block; }
+    .sidebar { display: flex; padding-block: .75rem; border-bottom: 1px solid var(--line); overflow: auto; white-space: nowrap; }
+    .sidebar a { border-inline-start: 0; border-bottom: 2px solid transparent; }
+  }
+  @media (max-width: 380px) { .repo, kbd { display: none; } }
+</style>

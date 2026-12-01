@@ -68,6 +68,7 @@ pub struct ProcessConfig {
     pub restart_on_fail: Option<bool>,
     pub fail_on_zero: Option<bool>,
     pub restart_ignores_deps: Option<bool>,
+    pub restart_with_deps: Option<bool>,
     /// Whether to automatically follow the logs of this process (default: true).
     pub follow: Option<bool>,
     /// Command to run before starting the main process.

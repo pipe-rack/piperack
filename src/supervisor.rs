@@ -44,6 +44,8 @@ struct ManagedProcess {
     retry_at: Option<Instant>,
     waiting_on: Vec<usize>,
     ignored_on_restart: Vec<usize>,
+    failures: u64,
+    dependency_failures: Option<Vec<u64>>,
     stop: Option<StopRequest>,
 }
 
@@ -146,6 +148,8 @@ impl Supervisor {
                 retry_at: None,
                 waiting_on: Vec::new(),
                 ignored_on_restart: Vec::new(),
+                failures: 0,
+                dependency_failures: None,
                 stop: None,
             })
             .collect();
@@ -206,7 +210,31 @@ impl Supervisor {
 
         // Let the application apply its exit policy before scheduling another launch.
         if self.notices.is_empty() && !self.shutting_down {
+            self.recover_dependents();
             self.start_pending();
+        }
+    }
+
+    fn recover_dependents(&mut self) {
+        let mut restart = Vec::new();
+        for (id, process) in self.processes.iter().enumerate() {
+            let Some(previous) = &process.dependency_failures else {
+                continue;
+            };
+            let upstream = &self.dependencies.upstream[id];
+            if process.stop.is_none()
+                && upstream.iter().all(|&dep| self.processes[dep].ready)
+                && upstream
+                    .iter()
+                    .zip(previous)
+                    .any(|(&dep, &failures)| self.processes[dep].failures != failures)
+            {
+                restart.push(id);
+            }
+        }
+        for id in restart {
+            self.request_stop(id, ProcessSignal::SigInt, true);
+            self.notices.push_back(Event::DependenciesRecovered { id });
         }
     }
 
@@ -378,6 +406,14 @@ impl Supervisor {
         self.processes[id].pre_completed = false;
         if phase == Phase::Main {
             self.processes[id].ignored_on_restart.clear();
+            if self.processes[id].spec.restart_with_deps {
+                self.processes[id].dependency_failures = Some(
+                    self.dependencies.upstream[id]
+                        .iter()
+                        .map(|&dep| self.processes[dep].failures)
+                        .collect(),
+                );
+            }
         }
         self.processes[id].run = Some(Run {
             phase,
@@ -475,6 +511,7 @@ impl Supervisor {
         process.pre_completed = false;
         process.waiting_on.clear();
         process.ignored_on_restart.clear();
+        process.dependency_failures = None;
         process.pending = restart && process.run.is_none();
         process.stop = process
             .run
@@ -526,6 +563,11 @@ impl Supervisor {
                 self.fail(id, "exited with code 0 (fail_on_zero)".to_string());
             }
             (Phase::Main, Ok(status)) => {
+                if status.success() {
+                    process.dependency_failures = None;
+                } else {
+                    process.failures += 1;
+                }
                 self.notices.push_back(Event::ProcessExited {
                     id,
                     code: status.code(),
@@ -539,6 +581,7 @@ impl Supervisor {
     fn fail(&mut self, id: usize, error: String) {
         let process = &mut self.processes[id];
         process.ready = false;
+        process.failures += 1;
         process.pending = false;
         process.pre_completed = false;
         process.waiting_on.clear();

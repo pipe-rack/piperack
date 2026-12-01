@@ -39,6 +39,8 @@ pub enum Event {
     ProcessWaiting { id: usize, deps: Vec<String> },
     /// An explicit restart bypassed dependencies that are unavailable.
     RestartIgnoringDependencies { id: usize, deps: Vec<String> },
+    /// A service is restarting because its dependencies recovered.
+    DependenciesRecovered { id: usize },
     /// A line of output (stdout or stderr) was received from a process.
     ProcessOutput {
         id: usize,

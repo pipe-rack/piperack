@@ -1051,6 +1051,7 @@ mod tests {
             restart_on_fail: false,
             fail_on_zero: false,
             restart_ignores_deps: false,
+            restart_with_deps: false,
             follow: true,
             pre_cmd: None,
             watch_paths: Vec::new(),

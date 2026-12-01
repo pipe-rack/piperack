@@ -1,0 +1,71 @@
+---
+import DocsLayout from '../layouts/DocsLayout.astro';
+import { pathFor } from '../docs';
+const lanes = [
+  { name: 'db', start: 0, ready: 2, end: 10 },
+  { name: 'api', start: 2, ready: 4, end: 9 },
+  { name: 'web', start: 4, ready: 5, end: 8 },
+];
+---
+<DocsLayout title="Process runner and supervisor" landing>
+  <section class="hero">
+    <div>
+      <h1>Run your stack in one terminal.</h1>
+      <p class="intro">Piperack starts services in dependency order, waits for readiness, and gives each process its own logs.</p>
+      <div class="links">
+        <a class="primary" href={pathFor('installation')}>Install Piperack</a>
+        <a href={pathFor('configuration')}>Configuration reference</a>
+      </div>
+    </div>
+    <div class="diagram">
+      <h2>Service lifecycle</h2>
+      <p>Dependencies start first and stop last.</p>
+      <div class="chart">
+        {lanes.map(({ name, start, ready, end }) => (
+          <div class="lane">
+            <b>{name}</b>
+            <div class="track" aria-hidden="true">
+              <span class="starting" style={`left:${start * 10}%; width:${(ready - start) * 10}%`} />
+              <span class="ready" style={`left:${ready * 10}%; width:${(end - ready) * 10}%`} />
+            </div>
+          </div>
+        ))}
+      </div>
+      <div class="legend"><span>Starting</span><span>Ready</span></div>
+    </div>
+  </section>
+  <section class="quick">
+    <h2>Start two services</h2>
+    <p>Save this as <code>piperack.toml</code>, then run <code>piperack</code> from the same directory.</p>
+    <pre><code>{`[[process]]
+name = "db"
+cmd = "docker compose up db"
+ready_check = { tcp = 5432 }
+
+[[process]]
+name = "api"
+cmd = "npm start"
+depends_on = ["db"]`}</code></pre>
+    <a href={pathFor('dependencies')}>Read the dependency guide</a>
+  </section>
+</DocsLayout>
+<style>
+  .hero { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); align-items: center; gap: clamp(2rem, 5vw, 5rem); }
+  .hero h1 { max-width: 10em; margin-bottom: 1rem; }
+  .intro { max-width: 36rem; font-size: clamp(1.05rem, 2vw, 1.25rem); color: var(--muted); }
+  .links { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; margin-top: 1.5rem; }
+  .primary { display: inline-block; border-radius: .35rem; padding: .55rem .85rem; background: var(--accent); color: var(--accent-text); font-weight: 650; text-decoration: none; }
+  .diagram { background: var(--surface); border: 1px solid var(--line); border-radius: .6rem; padding: clamp(1.1rem, 3vw, 2rem); }
+  .diagram h2 { margin: 0; font-size: 1.15rem; }
+  .diagram p { color: var(--muted); margin: .45rem 0 1.3rem; }
+  .lane { display: grid; grid-template-columns: 3rem 1fr; align-items: center; margin-block: .8rem; font-family: var(--mono); }
+  .track { height: 1.25rem; position: relative; border: 1px solid var(--line); border-radius: .2rem; }
+  .track span { position: absolute; height: 100%; border-radius: .15rem; }
+  .starting, .legend span:first-child::before { background: repeating-linear-gradient(130deg, var(--line) 0 4px, var(--surface) 4px 7px); }
+  .ready, .legend span:last-child::before { background: var(--accent); }
+  .legend { display: flex; gap: .8rem; margin-top: 1rem; color: var(--muted); }
+  .legend span::before { content: ""; display: inline-block; width: .8rem; height: .8rem; margin-right: .35rem; border: 1px solid var(--line); }
+  .quick { margin-top: clamp(2rem, 7vw, 5rem); max-width: 49rem; }
+  .quick pre { background: var(--surface); }
+  @media (max-width: 810px) { .hero { grid-template-columns: minmax(0, 1fr); } }
+</style>
