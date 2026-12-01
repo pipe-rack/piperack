@@ -1211,6 +1211,7 @@ dependencies = [
  "notify",
  "ratatui",
  "regex",
+ "regex-syntax",
  "reqwest",
  "serde",
  "serde_json",

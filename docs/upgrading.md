@@ -9,3 +9,5 @@
 - Set `restart_with_deps = true` to restart a service after its dependencies recover.
 - Watch entries now support globs, such as `*.go` and `src/**/*.ts`.
 - `--kill-others` returns an error when the process that triggered shutdown failed.
+- Unknown configuration options now produce warnings and are ignored.
+- Readiness checks now time out after 60 seconds by default. Increase `ready_timeout_ms` for slow starts, or set it to `0` to wait indefinitely. Invalid log patterns and port zero fail validation before launch.

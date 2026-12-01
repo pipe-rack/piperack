@@ -9,6 +9,27 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+// Keep the names used for typo diagnostics next to the fields accepted by Serde.
+macro_rules! settings {
+    (
+        $(#[$metadata:meta])* pub struct $name:ident {
+            $($(#[$field_metadata:meta])* pub $field:ident: $type:ty $(=> $key:literal)?,)*
+        }
+    ) => {
+        $(#[$metadata])*
+        pub struct $name {
+            $($(#[$field_metadata])* $(#[serde(rename = $key)])? pub $field: $type,)*
+        }
+
+        impl $name {
+            const KEYS: &'static [&'static str] = &[$(settings!(@key $field $(, $key)?)),*];
+        }
+    };
+    (@key $field:ident, $key:literal) => { $key };
+    (@key $field:ident) => { stringify!($field) };
+}
+
+settings! {
 /// Top-level configuration structure corresponding to `piperack.toml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -47,10 +68,11 @@ pub struct Config {
     /// Template for log file paths.
     pub log_file: Option<String>,
     /// List of processes to run.
-    #[serde(rename = "process")]
-    pub processes: Vec<ProcessConfig>,
+    pub processes: Vec<ProcessConfig> => "process",
+}
 }
 
+settings! {
 /// Configuration for a single process.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProcessConfig {
@@ -85,8 +107,10 @@ pub struct ProcessConfig {
     pub depends_on: Option<Vec<String>>,
     /// Readiness check configuration.
     pub ready_check: Option<ReadinessCheck>,
+    pub ready_timeout_ms: Option<u64>,
     /// Tags for grouping processes.
     pub tags: Option<Vec<String>>,
+}
 }
 
 /// Configuration for process readiness checks.
@@ -101,13 +125,81 @@ pub enum ReadinessCheck {
     Log(String),
 }
 
-/// Loads and parses the configuration from a file path.
-pub fn load_config(path: &Path) -> Result<Config> {
+pub const DEFAULT_READY_TIMEOUT_MS: u64 = 60_000;
+
+pub struct ConfigWarning {
+    pub process: Option<String>,
+    pub message: String,
+}
+
+/// Loads configuration and reports keys that Piperack did not recognize.
+pub fn load_config(path: &Path) -> Result<(Config, Vec<ConfigWarning>)> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;
     let config: Config = toml::from_str(&raw)
         .with_context(|| format!("failed to parse config file {}", path.display()))?;
-    Ok(config)
+    let raw: toml::Table = toml::from_str(&raw)?;
+    let mut warnings = Vec::new();
+    for key in raw
+        .keys()
+        .filter(|key| !Config::KEYS.contains(&key.as_str()))
+    {
+        warnings.push(unknown_option(None, key, Config::KEYS));
+    }
+    if let Some(processes) = raw.get("process").and_then(toml::Value::as_array) {
+        for (entry, process) in processes.iter().zip(&config.processes) {
+            if let Some(table) = entry.as_table() {
+                for key in table
+                    .keys()
+                    .filter(|key| !ProcessConfig::KEYS.contains(&key.as_str()))
+                {
+                    warnings.push(unknown_option(
+                        Some(&process.name),
+                        key,
+                        ProcessConfig::KEYS,
+                    ));
+                }
+            }
+        }
+    }
+    Ok((config, warnings))
+}
+
+fn unknown_option(process: Option<&str>, key: &str, known: &[&str]) -> ConfigWarning {
+    let location = process.map_or_else(
+        || "configuration".to_string(),
+        |name| format!("process {name:?}"),
+    );
+    let mut message = format!("warning: {location}: unknown option {key:?} is ignored");
+    if process.is_some() && Config::KEYS.contains(&key) {
+        message.push_str("; move this global option before the first [[process]]");
+    } else if let Some((_, closest)) = known
+        .iter()
+        .map(|&candidate| (edit_distance(key, candidate), candidate))
+        .filter(|&(distance, _)| distance <= 2)
+        .min()
+    {
+        message.push_str(&format!("; did you mean {closest:?}?"));
+    }
+    ConfigWarning {
+        process: process.map(str::to_owned),
+        message,
+    }
+}
+
+fn edit_distance(input: &str, candidate: &str) -> usize {
+    let mut previous: Vec<_> = (0..=candidate.len()).collect();
+    let mut row = vec![0; previous.len()];
+    for (i, byte) in input.bytes().enumerate() {
+        row[0] = i + 1;
+        for (j, expected) in candidate.bytes().enumerate() {
+            row[j + 1] = (previous[j] + usize::from(byte != expected))
+                .min(previous[j + 1] + 1)
+                .min(row[j] + 1);
+        }
+        std::mem::swap(&mut row, &mut previous);
+    }
+    previous[candidate.len()]
 }
 
 #[cfg(test)]

@@ -185,7 +185,7 @@ async fn run() -> Result<()> {
             }
         }
     }
-    let (specs, settings) = load_specs(&cli)?;
+    let (specs, settings, config_warnings) = load_specs(&cli)?;
     if specs.is_empty() {
         bail!("no processes defined (use piperack.toml or --name ... -- cmd)");
     }
@@ -229,6 +229,15 @@ async fn run() -> Result<()> {
     let mut ticker = tokio::time::interval(tick_rate);
     let mut result = Ok(());
     let mut output_state = OutputState::new(&app.processes, &settings);
+    for warning in config_warnings {
+        eprintln!("{}", warning.message);
+        if let Some(id) = warning.process.and_then(|name| app.processes.iter().position(|p| p.spec.name == name)) {
+            app.on_process_output(id, warning.message.clone(), StreamKind::Stderr);
+            output_state.log_event(id, &warning.message, &app, &settings);
+        } else if !settings.no_ui {
+            app.set_status_warning_for(warning.message, Duration::from_secs(10));
+        }
+    }
     let mut shutdown_started_at: Option<Instant> = None;
     let mut shutdown_with_active_processes = false;
     const MIN_SHUTDOWN_DISPLAY: Duration = Duration::from_millis(1500);
@@ -392,6 +401,17 @@ async fn run() -> Result<()> {
                         &mut restart_attempts,
                     ) {
                         result = Err(error);
+                    }
+                }
+            }
+            Event::ProcessUnhealthy { id, reason } => {
+                emit_tool_message(id, reason, &mut app, &settings, &mut output_state);
+                if !shutdown_in_progress {
+                    if settings.kill_others || settings.kill_others_on_fail {
+                        result = Err(anyhow!("{} failed", app.processes[id].spec.name));
+                        manager.begin_shutdown(ProcessSignal::SigInt);
+                    } else {
+                        manager.stop_failed(id);
                     }
                 }
             }
@@ -630,17 +650,19 @@ fn backoff_delay(attempt: u32, settings: &RunSettings) -> Duration {
     Duration::from_secs(delay.min(30))
 }
 
-fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings)> {
+fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings, Vec<config::ConfigWarning>)> {
     let mut specs = Vec::new();
     let mut config_max_lines = None;
     let mut config_meta = ConfigMeta::default();
+    let mut warnings = Vec::new();
     if !cli.no_config {
         let config_path = cli
             .config
             .clone()
             .or_else(|| default_config_path().filter(|path| path.exists()));
         if let Some(path) = config_path {
-            let config = config::load_config(&path)?;
+            let (config, diagnostics) = config::load_config(&path)?;
+            warnings = diagnostics;
             config_max_lines = config.max_lines;
             config_meta = ConfigMeta::from_config(&config);
             for process in config.processes {
@@ -671,7 +693,7 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings)> {
 
     ensure_unique_names(&specs)?;
     let settings = RunSettings::from_cli(cli, config_meta, config_max_lines);
-    Ok((specs, settings))
+    Ok((specs, settings, warnings))
 }
 
 fn default_config_path() -> Option<PathBuf> {
@@ -709,6 +731,7 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
         watch_debounce_ms: config.watch_debounce_ms.unwrap_or(200),
         depends_on: config.depends_on.unwrap_or_default(),
         ready_check: config.ready_check,
+        ready_timeout_ms: config.ready_timeout_ms.unwrap_or(config::DEFAULT_READY_TIMEOUT_MS),
         tags: config.tags.unwrap_or_default(),
     })
 }
@@ -854,6 +877,7 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: boo
             watch_debounce_ms,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
             tags: Vec::new(),
         });
     }
@@ -1133,6 +1157,7 @@ fn parse_named_commands(cli: &Cli) -> Result<Vec<ProcessSpec>> {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
             tags: Vec::new(),
         });
     }
@@ -1716,6 +1741,7 @@ mod tests {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
             tags: Vec::new(),
         }
     }
@@ -1799,6 +1825,7 @@ mod tests {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
             tags: Vec::new(),
         };
         assert_eq!(format_command(&spec), "cargo run -- help");

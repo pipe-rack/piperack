@@ -5,7 +5,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 
 use crate::events::{Event, ProcessSignal};
 use crate::output::StreamKind;
@@ -117,14 +116,88 @@ fn has_live_members(_group: u32) -> bool {
 }
 
 #[derive(Clone)]
+pub(super) struct LogReadiness {
+    regex: Regex,
+    partial: bool,
+}
+
+impl LogReadiness {
+    pub(super) fn new(pattern: &str) -> anyhow::Result<Self> {
+        use regex_syntax::hir::Look;
+
+        let regex = Regex::new(pattern)?;
+        let properties = regex_syntax::Parser::new().parse(pattern)?;
+        let assertions = properties.properties().look_set();
+        // Only inspect an incomplete line when adding bytes cannot invalidate a match.
+        let partial = ![
+            Look::End,
+            Look::EndLF,
+            Look::EndCRLF,
+            Look::WordAscii,
+            Look::WordAsciiNegate,
+            Look::WordUnicode,
+            Look::WordUnicodeNegate,
+            Look::WordStartAscii,
+            Look::WordEndAscii,
+            Look::WordStartUnicode,
+            Look::WordEndUnicode,
+            Look::WordEndHalfAscii,
+            Look::WordEndHalfUnicode,
+            Look::StartCRLF,
+        ]
+        .into_iter()
+        .any(|assertion| assertions.contains(assertion));
+        Ok(Self { regex, partial })
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct OutputReader {
     pub(super) id: usize,
     pub(super) generation: u64,
     pub(super) prefix: &'static str,
     pub(super) output: mpsc::Sender<Event>,
     pub(super) events: mpsc::Sender<Event>,
-    pub(super) readiness_regex: Option<Regex>,
+    pub(super) log_readiness: Option<LogReadiness>,
     pub(super) lossy: bool,
+}
+
+impl OutputReader {
+    async fn check_log(&mut self, line: &[u8], complete: bool) {
+        let Some(check) = &self.log_readiness else {
+            return;
+        };
+        if !complete && !check.partial {
+            return;
+        }
+        let clean = strip_ansi_escapes::strip(line);
+        let mut text = clean.as_slice();
+        if !complete {
+            if let Err(error) = std::str::from_utf8(text) {
+                if error.error_len().is_none() {
+                    text = &text[..error.valid_up_to()];
+                }
+            }
+        }
+        if check.regex.is_match(&String::from_utf8_lossy(text)) {
+            self.log_readiness = None;
+            let _ = self
+                .events
+                .send(Event::ReadinessPassed {
+                    id: self.id,
+                    generation: self.generation,
+                })
+                .await;
+        }
+    }
+
+    fn dropped_notice(&self, count: u64) -> Event {
+        Event::ProcessOutput {
+            id: self.id,
+            line: format!("[piperack] dropped {count} lines (output overflow)"),
+            stream: StreamKind::Stderr,
+        }
+    }
 }
 
 pub(super) async fn read_stream<R: AsyncRead + Unpin>(
@@ -132,39 +205,46 @@ pub(super) async fn read_stream<R: AsyncRead + Unpin>(
     reader: R,
     mut options: OutputReader,
 ) {
-    let mut lines = BufReader::new(reader).lines();
-    let mut dropped: u64 = 0;
-    let id = options.id;
-    let dropped_notice = |count| Event::ProcessOutput {
-        id,
-        line: format!("[piperack] dropped {count} lines (output overflow)"),
-        stream: StreamKind::Stderr,
-    };
-
-    while let Ok(Some(line)) = lines.next_line().await {
-        if options
-            .readiness_regex
-            .as_ref()
-            .is_some_and(|regex| regex.is_match(&line))
-        {
-            options.readiness_regex = None;
-            let _ = options
-                .events
-                .send(Event::ReadinessPassed {
-                    id,
-                    generation: options.generation,
-                })
-                .await;
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut dropped = 0_u64;
+    while let Ok(chunk) = reader.fill_buf().await {
+        let end_of_stream = chunk.is_empty();
+        if end_of_stream && line.is_empty() {
+            break;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let end = newline.unwrap_or(chunk.len());
+        line.extend_from_slice(&chunk[..end]);
+        reader.consume(end + usize::from(newline.is_some()));
+        let complete = newline.is_some() || end_of_stream;
+        if newline.is_some() && line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        options.check_log(&line, complete).await;
+        if !complete {
+            continue;
         }
 
-        let line = if options.prefix.is_empty() {
-            line
+        let text = String::from_utf8_lossy(&line);
+        let text = if options.prefix.is_empty() {
+            text.into_owned()
         } else {
-            format!("{}{}", options.prefix, line)
+            format!("{}{text}", options.prefix)
         };
-        let event = Event::ProcessOutput { id, line, stream };
+        line.clear();
+        let event = Event::ProcessOutput {
+            id: options.id,
+            line: text,
+            stream,
+        };
         if options.lossy {
-            if dropped > 0 && options.output.try_send(dropped_notice(dropped)).is_ok() {
+            if dropped > 0
+                && options
+                    .output
+                    .try_send(options.dropped_notice(dropped))
+                    .is_ok()
+            {
                 dropped = 0;
             }
             match options.output.try_send(event) {
@@ -176,10 +256,16 @@ pub(super) async fn read_stream<R: AsyncRead + Unpin>(
             return;
         }
     }
-
     if dropped > 0 {
-        let _ = options.output.send(dropped_notice(dropped)).await;
+        let _ = options.output.send(options.dropped_notice(dropped)).await;
     }
+}
+
+pub(super) async fn tcp_connects(port: u16) -> bool {
+    let v4 = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+    let v6 = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port));
+    let (v4, v6) = tokio::join!(v4, v6);
+    v4.is_ok() || v6.is_ok()
 }
 
 pub(super) async fn check_tcp_readiness(
@@ -188,13 +274,11 @@ pub(super) async fn check_tcp_readiness(
     port: u16,
     tx: mpsc::Sender<Event>,
 ) {
-    let addr = (std::net::Ipv4Addr::LOCALHOST, port);
-    let end = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < end {
-        if TcpStream::connect(addr).await.is_ok() {
+    loop {
+        if tcp_connects(port).await {
             let _ = tx.send(Event::ReadinessPassed { id, generation }).await;
             return;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }

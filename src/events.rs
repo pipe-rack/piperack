@@ -55,6 +55,8 @@ pub enum Event {
     },
     /// A process failed to start or encountered an error.
     ProcessFailed { id: usize, error: String },
+    /// A check failed while the process was running.
+    ProcessUnhealthy { id: usize, reason: String },
     /// A signal was sent to a process.
     ProcessSignal { id: usize, signal: ProcessSignal },
     /// A request to restart a process.

@@ -43,7 +43,7 @@ These options control the overall behavior of Piperack.
 
 ## Process Configuration
 
-Define processes in the `[[process]]` array.
+Define processes in the `[[process]]` array. Unknown options are ignored with a warning. Piperack suggests a matching option for common typos.
 
 ```toml
 [[process]]
@@ -93,7 +93,11 @@ See [Shutdown and restarts](usage.md#shutdown-and-restarts) for stop ordering.
 
 ### Readiness Checks
 
-Define how Piperack knows a process is "ready" (for `depends_on`).
+Define how Piperack knows a process is ready for `depends_on`.
+
+Set `ready_timeout_ms` per service to change the default of 60,000 milliseconds. A value of `0` waits indefinitely. On timeout, Piperack logs the missing condition, stops the service, and applies the configured failure policy. Increase the timeout for services that compile or initialize during startup. Piperack rejects an invalid log regex or a TCP port of zero before launch.
+
+TCP checks accept servers bound to IPv4 or IPv6 loopback. Log checks ignore ANSI escapes. Patterns that need an end-of-line assertion wait until the line ends.
 
 **TCP Port:**
 ```toml

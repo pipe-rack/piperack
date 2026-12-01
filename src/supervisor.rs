@@ -7,8 +7,7 @@ use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use regex::Regex;
+use anyhow::{bail, Context, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
@@ -46,6 +45,7 @@ struct ManagedProcess {
     ignored_on_restart: Vec<usize>,
     failures: u64,
     dependency_failures: Option<Vec<u64>>,
+    log_readiness: Option<io::LogReadiness>,
     stop: Option<StopRequest>,
 }
 
@@ -55,6 +55,8 @@ struct Run {
     pid: u32,
     stdin: Option<ChildStdin>,
     readiness_task: Option<JoinHandle<()>>,
+    readiness_deadline: Option<Instant>,
+    fault: Option<String>,
     shutdown: Option<ShutdownStage>,
     exit: Option<std::io::Result<ExitStatus>>,
 }
@@ -138,21 +140,35 @@ impl Supervisor {
         let dependencies = Dependencies::new(&specs)?;
         let processes = specs
             .into_iter()
-            .map(|spec| ManagedProcess {
-                spec,
-                run: None,
-                generation: 0,
-                ready: false,
-                pending: true,
-                pre_completed: false,
-                retry_at: None,
-                waiting_on: Vec::new(),
-                ignored_on_restart: Vec::new(),
-                failures: 0,
-                dependency_failures: None,
-                stop: None,
+            .map(|spec| {
+                let log_readiness = match &spec.ready_check {
+                    Some(ReadinessCheck::Log(pattern)) => {
+                        Some(io::LogReadiness::new(pattern).with_context(|| {
+                            format!("process {:?} has an invalid readiness regex", spec.name)
+                        })?)
+                    }
+                    Some(ReadinessCheck::Tcp(0)) => {
+                        bail!("process {:?} has an invalid readiness port (0)", spec.name)
+                    }
+                    _ => None,
+                };
+                Ok(ManagedProcess {
+                    spec,
+                    run: None,
+                    generation: 0,
+                    ready: false,
+                    pending: true,
+                    pre_completed: false,
+                    retry_at: None,
+                    waiting_on: Vec::new(),
+                    ignored_on_restart: Vec::new(),
+                    failures: 0,
+                    dependency_failures: None,
+                    log_readiness,
+                    stop: None,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             processes,
             dependencies,
@@ -206,6 +222,7 @@ impl Supervisor {
         for id in 0..self.processes.len() {
             self.poll_exit(id);
         }
+        self.poll_readiness_deadlines();
         self.advance_shutdowns();
 
         // Let the application apply its exit policy before scheduling another launch.
@@ -361,9 +378,10 @@ impl Supervisor {
         } else {
             ""
         };
-        let readiness_regex = match (&spec.ready_check, phase) {
-            (Some(ReadinessCheck::Log(pattern)), Phase::Main) => Regex::new(pattern).ok(),
-            _ => None,
+        let log_readiness = if phase == Phase::Main {
+            process.log_readiness.clone()
+        } else {
+            None
         };
         let reader_options = io::OutputReader {
             id,
@@ -371,7 +389,7 @@ impl Supervisor {
             prefix,
             output: self.output_tx.clone(),
             events: self.event_tx.clone(),
-            readiness_regex,
+            log_readiness,
             lossy: self.lossy_output,
         };
         if let Some(stdout) = child.stdout.take() {
@@ -402,6 +420,12 @@ impl Supervisor {
             None
         };
         let no_check = phase == Phase::Main && spec.ready_check.is_none();
+        let readiness_deadline = if phase == Phase::Main && !no_check && spec.ready_timeout_ms != 0
+        {
+            Instant::now().checked_add(Duration::from_millis(spec.ready_timeout_ms))
+        } else {
+            None
+        };
         let stdin = child.stdin.take();
         self.processes[id].pre_completed = false;
         if phase == Phase::Main {
@@ -421,6 +445,8 @@ impl Supervisor {
             pid,
             stdin,
             readiness_task,
+            readiness_deadline,
+            fault: None,
             shutdown: None,
             exit: None,
         });
@@ -441,10 +467,9 @@ impl Supervisor {
         let process = &self.processes[id];
         if process.generation == generation
             && process.stop.is_none()
-            && process
-                .run
-                .as_ref()
-                .is_some_and(|run| run.phase == Phase::Main && run.exit.is_none())
+            && process.run.as_ref().is_some_and(|run| {
+                run.phase == Phase::Main && run.exit.is_none() && run.fault.is_none()
+            })
         {
             self.set_ready(id);
         }
@@ -457,8 +482,56 @@ impl Supervisor {
     fn set_ready(&mut self, id: usize) {
         if !self.processes[id].ready {
             self.processes[id].ready = true;
+            if let Some(run) = self.processes[id].run.as_mut() {
+                run.readiness_deadline = None;
+            }
             self.notices.push_back(Event::ProcessReady { id });
         }
+    }
+
+    fn poll_readiness_deadlines(&mut self) {
+        let now = Instant::now();
+        for id in 0..self.processes.len() {
+            let process = &self.processes[id];
+            if process.stop.is_some()
+                || !process.run.as_ref().is_some_and(|run| {
+                    run.exit.is_none()
+                        && run.fault.is_none()
+                        && run
+                            .readiness_deadline
+                            .is_some_and(|deadline| now >= deadline)
+                })
+            {
+                continue;
+            }
+            let timeout = Duration::from_millis(process.spec.ready_timeout_ms);
+            let detail = match &process.spec.ready_check {
+                Some(ReadinessCheck::Tcp(port)) => format!("nothing listened on port {port}"),
+                Some(ReadinessCheck::Log(pattern)) => format!("no log line matched {pattern:?}"),
+                Some(ReadinessCheck::Delay(_)) => {
+                    "configured readiness delay did not finish".to_string()
+                }
+                None => continue,
+            };
+            self.flag_fault(
+                id,
+                format!("readiness timed out: {detail} within {timeout:?}"),
+            );
+        }
+    }
+
+    fn flag_fault(&mut self, id: usize, reason: String) {
+        let process = &mut self.processes[id];
+        process.ready = false;
+        if let Some(run) = process.run.as_mut() {
+            run.fault = Some(reason.clone());
+        }
+        self.notices
+            .push_back(Event::ProcessUnhealthy { id, reason });
+    }
+
+    pub fn stop_failed(&mut self, id: usize) {
+        self.request_stop(id, ProcessSignal::SigInt, false);
     }
 
     pub fn retry_after(&mut self, id: usize, delay: Duration) {
@@ -542,6 +615,12 @@ impl Supervisor {
         }
         let mut run = process.run.take().unwrap();
         let status = run.exit.take().unwrap();
+
+        if let Some(reason) = run.fault.take() {
+            process.stop = None;
+            self.fail(id, reason);
+            return;
+        }
 
         if let Some(stop) = process.stop.take() {
             process.pending = stop.restart;

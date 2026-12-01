@@ -48,6 +48,7 @@ pub struct ProcessSpec {
     pub depends_on: Vec<String>,
     /// Configuration for checking if the process is ready.
     pub ready_check: Option<ReadinessCheck>,
+    pub ready_timeout_ms: u64,
     /// Tags for grouping.
     pub tags: Vec<String>,
 }
@@ -136,6 +137,7 @@ mod tests {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
             tags: Vec::new(),
         };
         let state = ProcessState::new(spec, 10);

@@ -1060,6 +1060,7 @@ mod tests {
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
+            ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
             tags: Vec::new(),
         }
     }
