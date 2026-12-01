@@ -15,15 +15,40 @@ use crate::events::Event;
 use crate::output::StreamKind;
 use crate::process::{ProcessSpec, ProcessState};
 
-pub fn spawn_watchers(processes: &[ProcessState], tx: mpsc::Sender<Event>) {
+pub fn spawn_watchers(
+    processes: &[ProcessState],
+    directory: Option<&Path>,
+    exclusions: &[String],
+    tx: mpsc::Sender<Event>,
+) {
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("warning: could not resolve the watch directory: {error}");
+            return;
+        }
+    };
+    let project = directory.map_or_else(|| cwd.clone(), |directory| cwd.join(directory));
+    let project = project.canonicalize().unwrap_or(project);
+    let project_ignores = match build_ignores(exclusions, |message| eprintln!("warning: {message}"))
+    {
+        Ok(ignores) => ignores,
+        Err(error) => {
+            eprintln!("warning: could not configure project watch exclusions: {error}");
+            GlobSet::empty()
+        }
+    };
     for (id, process) in processes.iter().enumerate() {
         if process.spec.watch_paths.is_empty() {
             continue;
         }
         let spec = process.spec.clone();
         let tx = tx.clone();
+        let cwd = cwd.clone();
+        let project = project.clone();
+        let project_ignores = project_ignores.clone();
         std::thread::spawn(move || {
-            if let Err(error) = watch_process(id, &spec, &tx) {
+            if let Err(error) = watch_process(id, &spec, &cwd, project, project_ignores, &tx) {
                 warn(&tx, id, error);
             }
         });
@@ -38,12 +63,18 @@ fn warn(tx: &mpsc::Sender<Event>, id: usize, error: impl std::fmt::Display) {
     });
 }
 
-fn watch_process(id: usize, spec: &ProcessSpec, tx: &mpsc::Sender<Event>) -> Result<()> {
-    let cwd = std::env::current_dir()?;
+fn watch_process(
+    id: usize,
+    spec: &ProcessSpec,
+    cwd: &Path,
+    project: PathBuf,
+    project_ignores: GlobSet,
+    tx: &mpsc::Sender<Event>,
+) -> Result<()> {
     let base = spec
         .cwd
         .as_ref()
-        .map_or(cwd.clone(), |cwd_arg| cwd.join(cwd_arg));
+        .map_or_else(|| cwd.to_path_buf(), |cwd_arg| cwd.join(cwd_arg));
     let base = base.canonicalize().unwrap_or(base);
     let (raw_tx, raw_rx) = std::sync::mpsc::channel();
     let mut watcher = RecommendedWatcher::new(
@@ -56,7 +87,16 @@ fn watch_process(id: usize, spec: &ProcessSpec, tx: &mpsc::Sender<Event>) -> Res
 
     let mut rules = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut exclusions = spec.watch_ignore.clone();
     for entry in &spec.watch_paths {
+        if let Some(pattern) = entry.strip_prefix('!') {
+            if pattern.is_empty() {
+                warn(tx, id, "empty watch exclusion");
+            } else {
+                exclusions.push(pattern.to_string());
+            }
+            continue;
+        }
         match WatchRule::parse(&base, entry) {
             Ok((rule, root)) => {
                 rules.push(rule);
@@ -69,12 +109,14 @@ fn watch_process(id: usize, spec: &ProcessSpec, tx: &mpsc::Sender<Event>) -> Res
         return Ok(());
     }
 
-    let ignore = build_ignores(&spec.watch_ignore, |error| warn(tx, id, error))?;
+    let ignore = build_ignores(&exclusions, |error| warn(tx, id, error))?;
     let mut filters = Filters {
         base,
         rules,
         ignore,
-        respect_gitignore: !spec.watch_ignore_gitignore,
+        project,
+        project_ignores,
+        respect_gitignore: spec.watch_ignore_gitignore,
         gitignore: HashMap::new(),
     };
 
@@ -126,7 +168,10 @@ fn watch_process(id: usize, spec: &ProcessSpec, tx: &mpsc::Sender<Event>) -> Res
 }
 
 enum WatchRule {
-    Literal(PathBuf),
+    Literal {
+        target: PathBuf,
+        present: bool,
+    },
     Pattern {
         matcher: GlobMatcher,
         absolute: bool,
@@ -138,17 +183,24 @@ impl WatchRule {
         let path = Path::new(entry);
         let absolute = path.is_absolute();
         let separator = |component: &str| component.contains(['*', '?', '[', '{']);
+        if entry.is_empty() {
+            bail!("empty watch path");
+        }
         if !separator(entry) {
             let target = base.join(path);
-            if !target.exists() {
-                bail!("{} does not exist", target.display());
-            }
-            // Watch the parent so editor save-by-rename and directory recreation are visible.
-            let root = target
-                .parent()
-                .filter(|root| target != base && root.exists())
-                .unwrap_or(&target);
-            return Ok((Self::Literal(target.clone()), root.to_path_buf()));
+            // Keep watching the nearest existing parent while a literal path is absent.
+            let anchor = if target == base {
+                target.as_path()
+            } else {
+                target.parent().unwrap_or(&target)
+            };
+            let root = anchor
+                .ancestors()
+                .find(|path| path.is_dir())
+                .with_context(|| format!("no watch directory for {}", target.display()))?
+                .to_path_buf();
+            let present = target.exists();
+            return Ok((Self::Literal { target, present }, root));
         }
 
         let prefix: PathBuf = path
@@ -177,9 +229,19 @@ impl WatchRule {
         Ok((Self::Pattern { matcher, absolute }, root.to_path_buf()))
     }
 
-    fn matches(&self, path: &Path, relative: Option<&Path>) -> bool {
+    fn matches(&mut self, path: &Path, relative: Option<&Path>) -> bool {
         match self {
-            Self::Literal(target) => path.starts_with(target),
+            Self::Literal { target, present } => {
+                let direct = path.starts_with(&*target);
+                if !direct && !target.starts_with(path) {
+                    return false;
+                }
+                let exists = target.exists();
+                let appeared = exists && !*present;
+                let disappeared = !exists && *present;
+                *present = exists;
+                direct || appeared || disappeared
+            }
             Self::Pattern {
                 matcher,
                 absolute: true,
@@ -196,6 +258,8 @@ struct Filters {
     base: PathBuf,
     rules: Vec<WatchRule>,
     ignore: GlobSet,
+    project: PathBuf,
+    project_ignores: GlobSet,
     respect_gitignore: bool,
     gitignore: HashMap<PathBuf, Gitignore>,
 }
@@ -216,9 +280,17 @@ impl Filters {
 
     fn matches(&mut self, path: &Path, event: &NotifyEvent) -> bool {
         let relative = path.strip_prefix(&self.base).ok();
-        if !self.rules.iter().any(|rule| rule.matches(path, relative))
+        let mut included = false;
+        for rule in &mut self.rules {
+            included |= rule.matches(path, relative);
+        }
+        if !included
             || self.ignore.is_match(path)
             || relative.is_some_and(|path| self.ignore.is_match(path))
+            || self.project_ignores.is_match(path)
+            || path
+                .strip_prefix(&self.project)
+                .is_ok_and(|path| self.project_ignores.is_match(path))
         {
             return false;
         }
@@ -228,7 +300,7 @@ impl Filters {
             .find(|path| path.file_name().is_some_and(|name| name == ".git"));
         if let Some(git_dir) = git_dir {
             return self.rules.iter().any(
-                |rule| matches!(rule, WatchRule::Literal(target) if target.starts_with(git_dir)),
+                |rule| matches!(rule, WatchRule::Literal { target, .. } if target.starts_with(git_dir)),
             );
         }
         if !self.respect_gitignore {
@@ -314,8 +386,8 @@ mod tests {
     #[test]
     fn globs_distinguish_recursive_and_single_directory_matches() {
         let base = std::env::current_dir().unwrap();
-        let (recursive, _) = WatchRule::parse(&base, "**/*.{rs,toml}").unwrap();
-        let (shallow, _) = WatchRule::parse(&base, "*.rs").unwrap();
+        let (mut recursive, _) = WatchRule::parse(&base, "**/*.{rs,toml}").unwrap();
+        let (mut shallow, _) = WatchRule::parse(&base, "*.rs").unwrap();
         let nested = Path::new("src/main.rs");
         assert!(recursive.matches(&base.join(nested), Some(nested)));
         assert!(!shallow.matches(&base.join(nested), Some(nested)));

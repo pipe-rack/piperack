@@ -227,7 +227,12 @@ async fn run() -> Result<()> {
     } else if settings.input_enabled {
         spawn_stdin_listener(event_tx.clone());
     }
-    watch::spawn_watchers(&app.processes, event_tx.clone());
+    watch::spawn_watchers(
+        &app.processes,
+        settings.watch_directory.as_deref(),
+        &settings.watch_ignore,
+        event_tx.clone(),
+    );
 
     let mut ticker = tokio::time::interval(tick_rate);
     let mut result = Ok(());
@@ -684,6 +689,7 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings, Vec<config::C
     let mut config_max_lines = None;
     let mut config_meta = ConfigMeta::default();
     let mut warnings = Vec::new();
+    let mut config_directory = None;
     if !cli.no_config {
         let config_path = cli
             .config
@@ -691,6 +697,7 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings, Vec<config::C
             .or_else(|| default_config_path().filter(|path| path.exists()));
         if let Some(path) = config_path {
             let (config, diagnostics) = config::load_config(&path)?;
+            config_directory = path.parent().map(Path::to_path_buf);
             warnings = diagnostics;
             config_max_lines = config.max_lines;
             config_meta = ConfigMeta::from_config(&config);
@@ -721,7 +728,8 @@ fn load_specs(cli: &Cli) -> Result<(Vec<ProcessSpec>, RunSettings, Vec<config::C
     });
 
     ensure_unique_names(&specs)?;
-    let settings = RunSettings::from_cli(cli, config_meta, config_max_lines);
+    let mut settings = RunSettings::from_cli(cli, config_meta, config_max_lines);
+    settings.watch_directory = config_directory;
     Ok((specs, settings, warnings))
 }
 
@@ -756,7 +764,7 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
         pre_cmd: config.pre_cmd,
         watch_paths: config.watch.unwrap_or_default(),
         watch_ignore: config.watch_ignore.unwrap_or_default(),
-        watch_ignore_gitignore: config.watch_ignore_gitignore.unwrap_or(false),
+        watch_ignore_gitignore: config.watch_ignore_gitignore.unwrap_or(true),
         watch_debounce_ms: config.watch_debounce_ms.unwrap_or(200),
         depends_on: config.depends_on.unwrap_or_default(),
         ready_check: config.ready_check,
@@ -790,7 +798,7 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: boo
         let mut follow = true;
         let mut watch_paths = Vec::new();
         let mut watch_ignore = Vec::new();
-        let mut watch_ignore_gitignore = false;
+        let mut watch_ignore_gitignore = true;
         let mut watch_debounce_ms = 200;
         let mut restart_on_fail_local = restart_on_fail;
         let mut fail_on_zero_local = fail_on_zero;
@@ -860,9 +868,8 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: boo
                             .clone(),
                     );
                 }
-                "--watch-ignore-gitignore" => {
-                    watch_ignore_gitignore = true;
-                }
+                "--watch-ignore-gitignore" => watch_ignore_gitignore = true,
+                "--no-watch-ignore-gitignore" => watch_ignore_gitignore = false,
                 "--watch-debounce-ms" => {
                     idx += 1;
                     let value = args
@@ -970,6 +977,7 @@ struct ConfigMeta {
     shutdown_sigterm_ms: Option<u64>,
     handle_input: Option<bool>,
     log_file: Option<String>,
+    watch_ignore: Vec<String>,
 }
 
 impl ConfigMeta {
@@ -997,6 +1005,7 @@ impl ConfigMeta {
             shutdown_sigterm_ms: config.shutdown_sigterm_ms,
             handle_input: config.handle_input,
             log_file: config.log_file.clone(),
+            watch_ignore: config.watch_ignore.clone().unwrap_or_default(),
         }
     }
 }
@@ -1023,6 +1032,8 @@ struct RunSettings {
     shutdown_sigterm_ms: u64,
     input_enabled: bool,
     log_file: Option<String>,
+    watch_directory: Option<PathBuf>,
+    watch_ignore: Vec<String>,
 }
 
 impl RunSettings {
@@ -1088,6 +1099,8 @@ impl RunSettings {
             shutdown_sigterm_ms,
             input_enabled,
             log_file,
+            watch_directory: None,
+            watch_ignore: meta.watch_ignore,
         }
     }
 }
@@ -1189,7 +1202,7 @@ fn parse_named_commands(cli: &Cli) -> Result<Vec<ProcessSpec>> {
             pre_cmd: pre_cmds.get(idx).cloned().unwrap_or(None),
             watch_paths: Vec::new(),
             watch_ignore: Vec::new(),
-            watch_ignore_gitignore: false,
+            watch_ignore_gitignore: true,
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
@@ -1770,6 +1783,8 @@ mod tests {
             shutdown_sigterm_ms: 800,
             input_enabled: false,
             log_file: None,
+            watch_directory: None,
+            watch_ignore: Vec::new(),
         };
         assert_eq!(backoff_delay(1, &settings), Duration::from_millis(250));
     }
@@ -1790,7 +1805,7 @@ mod tests {
             pre_cmd: None,
             watch_paths: Vec::new(),
             watch_ignore: Vec::new(),
-            watch_ignore_gitignore: false,
+            watch_ignore_gitignore: true,
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,
@@ -1820,6 +1835,8 @@ mod tests {
             shutdown_sigterm_ms: 0,
             input_enabled: true,
             log_file: None,
+            watch_directory: None,
+            watch_ignore: Vec::new(),
         }
     }
 
@@ -1875,7 +1892,7 @@ mod tests {
             pre_cmd: None,
             watch_paths: Vec::new(),
             watch_ignore: Vec::new(),
-            watch_ignore_gitignore: false,
+            watch_ignore_gitignore: true,
             watch_debounce_ms: 200,
             depends_on: Vec::new(),
             ready_check: None,

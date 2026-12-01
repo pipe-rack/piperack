@@ -40,6 +40,7 @@ These options control the overall behavior of Piperack.
 | `shutdown_sigterm_ms` | `integer` | `800` | Time to wait after sending SIGTERM before force-killing. |
 | `handle_input` | `boolean` | `true` | Enable stdin forwarding. |
 | `log_file` | `string` | - | Template for writing logs to files (e.g., `logs/{name}.log`). |
+| `watch_ignore` | `list` | `[]` | Watch exclusions for every service, relative to the config directory. |
 
 ## Process Configuration
 
@@ -75,13 +76,17 @@ Piperack can restart processes when files change.
 [[process]]
 name = "server"
 cmd = "go run main.go"
-watch = ["*.go", "templates/"]
-watch_ignore = ["*_test.go"]
+watch = ["**/*.go", "templates/", "!**/*_test.go"]
+watch_ignore = ["tmp/"]
 watch_ignore_gitignore = true
 watch_debounce_ms = 500
 ```
 
-Watch entries can be literal paths or shell-style globs. For example, `*.go` matches Go files directly in the working directory, while `src/**/*.{ts,tsx}` matches both extensions anywhere under `src`. Prefer a named directory for recursive globs in large projects. A watch entry that cannot be registered produces a warning for that process. Other entries continue watching.
+Watch entries can be literal paths or shell-style globs. For example, `*.go` matches Go files directly in the working directory, while `src/**/*.{ts,tsx}` matches both extensions anywhere under `src`. Prefer a named directory for recursive globs in large projects. A watch entry that cannot be registered produces a warning for that process. Other entries continue watching. A literal path can be absent at startup. Piperack starts watching for changes when the file or directory appears.
+
+Add `watch_ignore` before the first `[[process]]` to exclude paths for the whole project. You can also use a per-process `watch_ignore` list or prefix a watch glob with `!`, such as `!**/*_test.go`. Per-process entries resolve from that service’s working directory. Project-wide entries resolve from the directory containing the config file.
+
+Piperack honors Git ignore rules by default. Set `watch_ignore_gitignore = false` on a process if it needs changes to Git-ignored files. Explicit exclusions still apply.
 
 ### Dependency Order
 

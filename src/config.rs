@@ -67,6 +67,8 @@ pub struct Config {
     pub handle_input: Option<bool>,
     /// Template for log file paths.
     pub log_file: Option<String>,
+    /// Watch exclusions relative to the project configuration file.
+    pub watch_ignore: Option<Vec<String>>,
     /// List of processes to run.
     pub processes: Vec<ProcessConfig> => "process",
 }
@@ -99,7 +101,7 @@ pub struct ProcessConfig {
     pub watch: Option<Vec<String>>,
     /// List of patterns to ignore when watching.
     pub watch_ignore: Option<Vec<String>>,
-    /// Whether to respect .gitignore when watching (default: false).
+    /// Whether to skip Git-ignored paths when watching (default: true).
     pub watch_ignore_gitignore: Option<bool>,
     /// Debounce interval in milliseconds for watch events.
     pub watch_debounce_ms: Option<u64>,

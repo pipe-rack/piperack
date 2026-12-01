@@ -13,3 +13,5 @@
 - Readiness checks now time out after 60 seconds by default. Increase `ready_timeout_ms` for slow starts, or set it to `0` to wait indefinitely. Invalid log patterns and port zero fail validation before launch.
 - TCP readiness checks warn about occupied ports. If a configured dependent requires the service, Piperack fails the startup instead of using the existing listener as proof of readiness.
 - Health checks can monitor running services when configured with `health_check`.
+- The watch flag now matches its name. `watch_ignore_gitignore = true` skips Git-ignored paths, and that is the default. If you previously set `true` to see ignored files, change it to `false`.
+- Watch entries can name paths that appear after startup. To exclude paths, use project-wide `watch_ignore` or negative watch globs such as `!**/*_test.go`.

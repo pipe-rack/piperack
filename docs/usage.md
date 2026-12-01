@@ -82,12 +82,13 @@ When defining processes inline with `--name <name> ... -- <cmd>`, you can use th
 | `--restart-ignores-deps` | Allow manual and watch-triggered restarts with unavailable dependencies outside the restart group. |
 | `--pre <cmd>` | Command to run before the main process. |
 | `--watch <path>` | Watch a path or quoted glob for changes. |
-| `--watch-ignore <path>` | Ignore path when watching. |
+| `--watch-ignore <path>` | Ignore a path or glob when watching. |
+| `--watch-ignore-gitignore` / `--no-watch-ignore-gitignore` | Respect or bypass Git ignore rules for this process. |
 | `--watch-debounce-ms <ms>` | Debounce time for watch events. |
 
 **Example:**
 ```bash
-piperack --name api --cwd ./backend --watch src -- cargo run
+piperack --name api --cwd ./backend --watch "src/**/*.rs" --watch '!**/*_test.rs' -- cargo run
 ```
 
 ### Shorthand Mode
