@@ -7,3 +7,5 @@
 - Inline commands accept `piperack --name api -- cargo run`. The earlier form with an extra `--` still works.
 - `--kill-others-on-fail` returns an error when a failure triggers shutdown.
 - Set `restart_with_deps = true` to restart a service after its dependencies recover.
+- Watch entries now support globs, such as `*.go` and `src/**/*.ts`.
+- `--kill-others` returns an error when the process that triggered shutdown failed.

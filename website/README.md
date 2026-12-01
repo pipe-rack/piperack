@@ -11,3 +11,5 @@ npm run build
 ```
 
 Use `DOCS_BASE=/piperack npm run build` to build for a GitHub Pages project path. Set `DOCS_SITE` to the public origin for a deployed build.
+
+The repository's Documentation workflow builds the site and checks links on pull requests and pushes to `main` that change the docs. To publish for the first time, set the repository’s Pages source to GitHub Actions. Run the workflow manually with **Publish to GitHub Pages** selected. The publish run uses the configured Pages address.

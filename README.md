@@ -87,7 +87,7 @@ cmd = "go run main.go"
 tags = ["backend"]
 # Block startup until dependencies are healthy.
 depends_on = ["postgres", "redis"]
-watch = ["main.go"]
+watch = ["*.go"]
 
 # 4. Frontend
 [[process]]

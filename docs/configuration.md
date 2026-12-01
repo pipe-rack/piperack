@@ -32,7 +32,7 @@ These options control the overall behavior of Piperack.
 | `timestamp` | `boolean` | `false` | Add timestamps to logs in non-TUI mode. |
 | `output` | `string` | `"combined"` | Output mode for non-TUI runs: `combined`, `grouped`, `raw`. |
 | `success` | `string` | `"last"` | Exit policy: `first` (exit on first success), `last` (wait for all, fail if last fails), `all` (wait for all). |
-| `kill_others` | `boolean` | `false` | If one process exits, kill all others. |
+| `kill_others` | `boolean` | `false` | If one process exits, stop the others and return its success or failure. |
 | `kill_others_on_fail` | `boolean` | `false` | If one process fails (non-zero exit), kill all others. |
 | `restart_tries` | `integer` | - | Maximum number of restart attempts (default: infinite). |
 | `restart_delay_ms` | `integer` | - | Delay in milliseconds before restarting a process. |
@@ -75,11 +75,13 @@ Piperack can restart processes when files change.
 [[process]]
 name = "server"
 cmd = "go run main.go"
-watch = ["main.go", "templates/"]
+watch = ["*.go", "templates/"]
 watch_ignore = ["*_test.go"]
 watch_ignore_gitignore = true
 watch_debounce_ms = 500
 ```
+
+Watch entries can be literal paths or shell-style globs. For example, `*.go` matches Go files directly in the working directory, while `src/**/*.{ts,tsx}` matches both extensions anywhere under `src`. Prefer a named directory for recursive globs in large projects. A watch entry that cannot be registered produces a warning for that process. Other entries continue watching.
 
 ### Dependency Order
 

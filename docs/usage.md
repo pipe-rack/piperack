@@ -44,7 +44,7 @@ piperack --names "api,web" "cargo run" "npm start"
 | `--timestamp` | Prepend timestamp to each line. |
 | `--output <mode>` | Output mode for `--no-ui`: `combined`, `grouped`, `raw`. |
 | `--success <policy>` | Exit policy: `first`, `last`, `all`. |
-| `--kill-others` | Kill all processes if one exits. |
+| `--kill-others` | Stop the other processes and return the triggering process’s success or failure. |
 | `--kill-others-on-fail` | Stop the other processes and exit with an error if one fails. |
 | `--restart-tries <n>` | Max restart attempts for `restart_on_fail`. |
 | `--restart-delay-ms <ms>` | Delay before restarting (ms). |
@@ -75,7 +75,7 @@ When defining processes inline with `--name <name> ... -- <cmd>`, you can use th
 | `--fail-on-zero` | Treat a natural exit with code zero as a failure. |
 | `--restart-ignores-deps` | Allow manual and watch-triggered restarts with unavailable dependencies outside the restart group. |
 | `--pre <cmd>` | Command to run before the main process. |
-| `--watch <path>` | Watch path for changes. |
+| `--watch <path>` | Watch a path or quoted glob for changes. |
 | `--watch-ignore <path>` | Ignore path when watching. |
 | `--watch-debounce-ms <ms>` | Debounce time for watch events. |
 

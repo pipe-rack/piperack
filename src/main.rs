@@ -1516,7 +1516,7 @@ fn after_process_exit(
         || (matches!(settings.success, SuccessPolicy::First) && success)
     {
         manager.begin_shutdown(ProcessSignal::SigInt);
-        if settings.kill_others_on_fail && !success {
+        if (settings.kill_others || settings.kill_others_on_fail) && !success {
             return Some(anyhow!("{} failed", app.processes[id].spec.name));
         }
     } else if let Some(info) = handle_restart(id, code, app, settings, restart_attempts, manager) {
