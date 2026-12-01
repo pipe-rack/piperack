@@ -17,7 +17,7 @@ mod tui;
 mod update;
 mod watch;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::panic::AssertUnwindSafe;
@@ -202,7 +202,7 @@ async fn run() -> Result<()> {
         event_tx.clone(),
         output_tx.clone(),
         shutdown,
-        !settings.no_ui,
+        !settings.no_ui && settings.log_file.is_none(),
     )?;
     let mut app = App::new(
         specs,
@@ -261,6 +261,15 @@ async fn run() -> Result<()> {
                 }
             };
             let shutdown_in_progress = manager.is_shutting_down();
+
+            if matches!(event, Event::ProcessExited { .. } | Event::ProcessFailed { .. }) {
+                // All output for this run was enqueued before its exit notice.
+                for _ in 0..output_rx.len() {
+                    if let Ok(Event::ProcessOutput { id, line, stream }) = output_rx.try_recv() {
+                        receive_process_output(id, line, stream, &mut app, &settings, &mut output_state);
+                    }
+                }
+            }
 
             match event {
                 Event::Tick => {
@@ -351,17 +360,7 @@ async fn run() -> Result<()> {
                     );
                 }
                 Event::ProcessOutput { id, line, stream } => {
-                    let line_for_output = line.clone();
-                    app.on_process_output(id, line, stream);
-                    if settings.no_ui {
-                        output_state.handle_event(
-                            &Event::ProcessOutput { id, line: line_for_output, stream },
-                            &app,
-                            &settings,
-                        );
-                    } else {
-                        output_state.log_event(id, &line_for_output, &app, &settings);
-                    }
+                    receive_process_output(id, line, stream, &mut app, &settings, &mut output_state);
                 }
                 Event::ProcessExited {
                     id,
@@ -407,6 +406,7 @@ async fn run() -> Result<()> {
                             result = Err(error);
                         }
                     }
+                    output_state.flush_group(id);
                 }
                 Event::ReadinessPortProbed { id, probe, busy } => {
                     manager.port_probe_completed(id, probe, busy);
@@ -430,6 +430,9 @@ async fn run() -> Result<()> {
                 }
                 Event::ProcessFailed { id, error } => {
                     let error_message = error.clone();
+                    if settings.no_ui && (settings.raw || settings.output_mode != OutputMode::Combined) {
+                        eprintln!("{}: {error_message}", app.processes[id].spec.name);
+                    }
                     app.on_process_failed(id, error);
                     let name = app
                         .processes
@@ -466,6 +469,7 @@ async fn run() -> Result<()> {
                             result = Err(error);
                         }
                     }
+                    output_state.flush_group(id);
                 }
                 Event::ProcessSignal { id, signal } => {
                     let name = app
@@ -560,12 +564,15 @@ async fn run() -> Result<()> {
         drop(terminal.take());
     }
 
+    output_rx.close();
+    event_rx.close();
     manager.shutdown_all().await;
     while let Ok(Event::ProcessOutput { id, line, stream }) = output_rx.try_recv() {
-        if settings.no_ui {
-            output_state.handle_event(&Event::ProcessOutput { id, line, stream }, &app, &settings);
-        } else {
-            output_state.log_event(id, &line, &app, &settings);
+        receive_process_output(id, line, stream, &mut app, &settings, &mut output_state);
+    }
+    if settings.no_ui {
+        for id in 0..app.processes.len() {
+            output_state.flush_group(id);
         }
     }
     if let Some(mut terminal) = terminal {
@@ -1213,6 +1220,24 @@ fn parse_aligned_list(values: &[String], len: usize, label: &str) -> Result<Vec<
     Ok(values.iter().cloned().map(Some).collect())
 }
 
+#[derive(Default)]
+struct GroupedOutput {
+    lines: VecDeque<String>,
+    dropped: u64,
+}
+
+impl GroupedOutput {
+    fn push(&mut self, line: String, limit: usize) {
+        if self.lines.len() == limit {
+            self.lines.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        if limit != 0 {
+            self.lines.push_back(line);
+        }
+    }
+}
+
 struct OutputState {
     // Formatting/output state for non-TUI mode.
     output_mode: OutputMode,
@@ -1222,8 +1247,9 @@ struct OutputState {
     prefix_colors: bool,
     timestamp: bool,
     start: std::time::Instant,
-    grouped: Vec<Vec<String>>,
-    logs: Vec<Option<std::io::BufWriter<std::fs::File>>>,
+    grouped: Vec<GroupedOutput>,
+    max_lines: usize,
+    logs: Vec<Option<std::fs::File>>,
     names: Vec<String>,
     exit_codes: Vec<Option<i32>>,
     exited: Vec<bool>,
@@ -1232,7 +1258,7 @@ struct OutputState {
 
 impl OutputState {
     fn new(processes: &[ProcessState], settings: &RunSettings) -> Self {
-        let grouped = vec![Vec::new(); processes.len()];
+        let grouped = processes.iter().map(|_| GroupedOutput::default()).collect();
         let logs = init_log_writers(processes, settings.log_file.as_deref());
         let names = processes
             .iter()
@@ -1247,6 +1273,7 @@ impl OutputState {
             timestamp: settings.timestamp,
             start: std::time::Instant::now(),
             grouped,
+            max_lines: settings.max_lines,
             logs,
             names,
             exit_codes: vec![None; processes.len()],
@@ -1261,7 +1288,7 @@ impl OutputState {
             let output = self.format_line(*id, line, app, settings);
             self.write_line(*id, &output);
             if self.output_mode == OutputMode::Grouped {
-                self.grouped[*id].push(output);
+                self.grouped[*id].push(output, self.max_lines);
             } else if self.output_mode != OutputMode::Raw {
                 println!("{}", output);
             } else {
@@ -1282,17 +1309,21 @@ impl OutputState {
         self.exit_codes[id] = code;
         self.exited[id] = true;
         self.last_exit = Some((id, code));
-        if self.output_mode == OutputMode::Grouped {
-            if let Some(process) = self.grouped.get(id) {
-                if !process.is_empty() {
-                    let name = self.names.get(id).map(String::as_str).unwrap_or("process");
-                    let header = format!("== {} ==", name);
-                    println!("{}", header);
-                    for line in process {
-                        println!("{}", line);
-                    }
-                }
-            }
+    }
+
+    fn flush_group(&mut self, id: usize) {
+        let group = &mut self.grouped[id];
+        if group.dropped == 0 && group.lines.is_empty() {
+            return;
+        }
+
+        println!("== {} ==", self.names[id]);
+        let dropped = std::mem::take(&mut group.dropped);
+        if dropped > 0 {
+            println!("[piperack] dropped {dropped} older lines (max_lines)");
+        }
+        for line in group.lines.drain(..) {
+            println!("{line}");
         }
     }
 
@@ -1350,7 +1381,10 @@ impl OutputState {
 
     fn write_line(&mut self, id: usize, line: &str) {
         if let Some(Some(writer)) = self.logs.get_mut(id) {
-            let _ = writeln!(writer, "{}", line);
+            if let Err(error) = writeln!(writer, "{line}") {
+                eprintln!("could not write log file for {}: {error}", self.names[id]);
+                self.logs[id] = None;
+            }
         }
     }
 }
@@ -1358,7 +1392,7 @@ impl OutputState {
 fn init_log_writers(
     processes: &[ProcessState],
     template: Option<&str>,
-) -> Vec<Option<std::io::BufWriter<std::fs::File>>> {
+) -> Vec<Option<std::fs::File>> {
     // Create per-process log writers from a template, if provided.
     let mut writers = Vec::new();
     for (idx, process) in processes.iter().enumerate() {
@@ -1368,9 +1402,13 @@ fn init_log_writers(
             if let Some(parent) = std::path::Path::new(&path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::File::create(path)
-                .ok()
-                .map(std::io::BufWriter::new)
+            match std::fs::File::create(&path) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    eprintln!("could not open log file {path:?}: {error}");
+                    None
+                }
+            }
         });
         writers.push(writer);
     }
@@ -1427,6 +1465,22 @@ fn format_command(spec: &ProcessSpec) -> String {
     shell_words::join(parts)
 }
 
+fn receive_process_output(
+    id: usize,
+    line: String,
+    stream: StreamKind,
+    app: &mut App,
+    settings: &RunSettings,
+    output_state: &mut OutputState,
+) {
+    if settings.no_ui {
+        output_state.handle_event(&Event::ProcessOutput { id, line, stream }, app, settings);
+    } else {
+        output_state.log_event(id, &line, app, settings);
+        app.on_process_output(id, line, stream);
+    }
+}
+
 fn emit_tool_message(
     id: usize,
     text: String,
@@ -1438,20 +1492,7 @@ fn emit_tool_message(
         return;
     }
     let message = format_tool_message(&text, settings.use_symbols);
-    app.on_process_output(id, message.clone(), StreamKind::Stdout);
-    if settings.no_ui {
-        output_state.handle_event(
-            &Event::ProcessOutput {
-                id,
-                line: message,
-                stream: StreamKind::Stdout,
-            },
-            app,
-            settings,
-        );
-    } else {
-        output_state.log_event(id, &message, app, settings);
-    }
+    receive_process_output(id, message, StreamKind::Stdout, app, settings, output_state);
 }
 
 struct RestartInfo {

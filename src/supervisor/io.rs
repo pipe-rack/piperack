@@ -1,10 +1,14 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use regex::Regex;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::events::{Event, ProcessSignal};
 use crate::output::StreamKind;
@@ -184,6 +188,8 @@ pub(super) struct OutputReader {
     pub(super) output: mpsc::Sender<Event>,
     pub(super) events: mpsc::Sender<Event>,
     pub(super) log_readiness: Option<LogReadiness>,
+    pub(super) log_matched: Arc<AtomicBool>,
+    pub(super) finished: watch::Receiver<bool>,
     pub(super) lossy: bool,
 }
 
@@ -206,6 +212,7 @@ impl OutputReader {
         }
         if check.regex.is_match(&String::from_utf8_lossy(text)) {
             self.log_readiness = None;
+            self.log_matched.store(true, Ordering::Release);
             let _ = self
                 .events
                 .send(Event::ReadinessPassed {
@@ -233,7 +240,15 @@ pub(super) async fn read_stream<R: AsyncRead + Unpin>(
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     let mut dropped = 0_u64;
-    while let Ok(chunk) = reader.fill_buf().await {
+    loop {
+        // After the group stops, consume available bytes and stop at EOF or an empty
+        // pipe. An unrelated process that inherited the writer cannot hold this run open.
+        let chunk = tokio::select! {
+            biased;
+            chunk = reader.fill_buf() => chunk,
+            _ = options.finished.wait_for(|finished| *finished) => Ok(&[][..]),
+        };
+        let Ok(chunk) = chunk else { break };
         let end_of_stream = chunk.is_empty();
         if end_of_stream && line.is_empty() {
             break;

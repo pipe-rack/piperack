@@ -6,12 +6,16 @@ mod io;
 
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -61,6 +65,9 @@ struct Run {
     pid: u32,
     stdin: Option<ChildStdin>,
     readiness_task: Option<JoinHandle<()>>,
+    log_matched: Arc<AtomicBool>,
+    finished: watch::Sender<bool>,
+    readers: Vec<JoinHandle<()>>,
     readiness_deadline: Option<Instant>,
     health_task: Option<JoinHandle<()>>,
     health_failures: u32,
@@ -455,6 +462,8 @@ impl Supervisor {
         } else {
             None
         };
+        let log_matched = Arc::new(AtomicBool::new(false));
+        let (finished, finished_rx) = watch::channel(false);
         let reader_options = io::OutputReader {
             id,
             generation,
@@ -462,17 +471,24 @@ impl Supervisor {
             output: self.output_tx.clone(),
             events: self.event_tx.clone(),
             log_readiness,
+            log_matched: log_matched.clone(),
+            finished: finished_rx,
             lossy: self.lossy_output,
         };
+        let mut readers = Vec::with_capacity(2);
         if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(read_stream(
+            readers.push(tokio::spawn(read_stream(
                 StreamKind::Stdout,
                 stdout,
                 reader_options.clone(),
-            ));
+            )));
         }
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(read_stream(StreamKind::Stderr, stderr, reader_options));
+            readers.push(tokio::spawn(read_stream(
+                StreamKind::Stderr,
+                stderr,
+                reader_options,
+            )));
         }
 
         let readiness_task = if phase == Phase::Main {
@@ -518,6 +534,9 @@ impl Supervisor {
             pid,
             stdin,
             readiness_task,
+            log_matched,
+            finished,
+            readers,
             readiness_deadline,
             health_task: None,
             health_failures: 0,
@@ -741,6 +760,12 @@ impl Supervisor {
         if group_has_live_processes(run.pid) {
             return;
         }
+        if !*run.finished.borrow() {
+            run.finished.send_replace(true);
+        }
+        if run.readers.iter().any(|reader| !reader.is_finished()) {
+            return;
+        }
         let mut run = process.run.take().unwrap();
         let status = run.exit.take().unwrap();
 
@@ -771,6 +796,10 @@ impl Supervisor {
             }
             (Phase::Main, Ok(status)) => {
                 if status.success() {
+                    if run.log_matched.load(Ordering::Acquire) && !process.ready {
+                        process.ready = true;
+                        self.notices.push_back(Event::ProcessReady { id });
+                    }
                     process.dependency_failures = None;
                 } else {
                     process.failures += 1;
@@ -870,6 +899,9 @@ impl Drop for Supervisor {
             }
             if let Some(run) = process.run.as_mut() {
                 run.cancel_checks();
+                for reader in &run.readers {
+                    reader.abort();
+                }
                 force_kill(&mut run.child, run.pid);
             }
         }

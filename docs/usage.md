@@ -53,6 +53,12 @@ piperack --names "api,web" "cargo run" "npm start"
 | `--no-input` | Disable input forwarding. |
 | `--log-file <tpl>` | Log file template (e.g. `logs/{name}.log`). |
 
+### Grouped output and log files
+
+With `--no-ui --output grouped`, Piperack prints each run once. It keeps the newest `max_lines` lines per process and reports how many older lines it dropped. The TUI status line also reports lines evicted from its scrollback.
+
+Set `--log-file 'logs/{name}.log'` or `log_file` in the configuration to write every line as it arrives, including lines later evicted from memory. Each Piperack invocation opens a fresh file at the configured path.
+
 ### Update Hints
 
 By default, Piperack checks GitHub Releases at most once per day and shows a one-line hint if a newer version is available. To disable the check:

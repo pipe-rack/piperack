@@ -752,8 +752,9 @@ impl App {
     pub fn status_line(&self) -> String {
         if self.timeline_view {
             return format!(
-                "Timeline | lines: {} | follow: {} | ansi: {}",
+                "Timeline | lines: {} | dropped: {} | follow: {} | ansi: {}",
                 self.timeline.len(),
+                self.timeline.dropped(),
                 if self.timeline_follow { "on" } else { "off" },
                 if self.strip_ansi { "off" } else { "on" }
             );
@@ -781,11 +782,12 @@ impl App {
             .map(|t| format_duration(t.elapsed()))
             .unwrap_or_else(|| "-".into());
         format!(
-            "{} | status: {} | pid: {} | lines: {} | elapsed: {} | follow: {} | ansi: {} | input: {}",
+            "{} | status: {} | pid: {} | lines: {} | dropped: {} | elapsed: {} | follow: {} | ansi: {} | input: {}",
             process.spec.name,
             status,
             pid,
             lines,
+            process.logs.dropped(),
             elapsed,
             if process.follow { "on" } else { "off" },
             if self.strip_ansi { "off" } else { "on" },
