@@ -51,7 +51,7 @@ struct ManagedProcess {
     waiting_on: Vec<usize>,
     ignored_on_restart: Vec<usize>,
     failures: u64,
-    dependency_failures: Option<Vec<u64>>,
+    dependency_failures: Option<Vec<Option<u64>>>,
     log_readiness: Option<io::LogReadiness>,
     port_checked: bool,
     port_probe_generation: u64,
@@ -273,7 +273,7 @@ impl Supervisor {
                 && upstream
                     .iter()
                     .zip(previous)
-                    .any(|(&dep, &failures)| self.processes[dep].failures != failures)
+                    .any(|(&dep, &failures)| Some(self.processes[dep].failures) != failures)
             {
                 restart.push(id);
             }
@@ -525,7 +525,10 @@ impl Supervisor {
                 self.processes[id].dependency_failures = Some(
                     self.dependencies.upstream[id]
                         .iter()
-                        .map(|&dep| self.processes[dep].failures)
+                        .map(|&dep| {
+                            let dependency = &self.processes[dep];
+                            dependency.ready.then_some(dependency.failures)
+                        })
                         .collect(),
                 );
             }
