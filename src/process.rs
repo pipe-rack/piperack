@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::config::ReadinessCheck;
+use crate::config::{HealthSettings, ReadinessCheck};
 use crate::output::LogBuffer;
 
 /// Specification for a process to be run.
@@ -49,6 +49,7 @@ pub struct ProcessSpec {
     /// Configuration for checking if the process is ready.
     pub ready_check: Option<ReadinessCheck>,
     pub ready_timeout_ms: u64,
+    pub health: Option<HealthSettings>,
     /// Tags for grouping.
     pub tags: Vec<String>,
 }
@@ -138,6 +139,7 @@ mod tests {
             depends_on: Vec::new(),
             ready_check: None,
             ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         };
         let state = ProcessState::new(spec, 10);

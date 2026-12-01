@@ -108,6 +108,10 @@ pub struct ProcessConfig {
     /// Readiness check configuration.
     pub ready_check: Option<ReadinessCheck>,
     pub ready_timeout_ms: Option<u64>,
+    pub health_check: Option<HealthCheck>,
+    pub health_interval_ms: Option<u64>,
+    pub health_timeout_ms: Option<u64>,
+    pub health_retries: Option<u32>,
     /// Tags for grouping processes.
     pub tags: Option<Vec<String>>,
 }
@@ -123,6 +127,23 @@ pub enum ReadinessCheck {
     Delay(u64),
     /// Wait for a log line matching a regex.
     Log(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheck {
+    Tcp(u16),
+    Http(String),
+    /// A trusted local manifest command, using the same execution rules as `cmd`.
+    Cmd(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct HealthSettings {
+    pub check: HealthCheck,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub retries: u32,
 }
 
 pub const DEFAULT_READY_TIMEOUT_MS: u64 = 60_000;

@@ -404,6 +404,15 @@ async fn run() -> Result<()> {
                     }
                 }
             }
+            Event::ReadinessPortProbed { id, probe, busy } => {
+                manager.port_probe_completed(id, probe, busy);
+            }
+            Event::HealthResult { id, generation, result } => {
+                manager.health_result(id, generation, result);
+            }
+            Event::ProcessDiagnostic { id, message } => {
+                emit_tool_message(id, message, &mut app, &settings, &mut output_state);
+            }
             Event::ProcessUnhealthy { id, reason } => {
                 emit_tool_message(id, reason, &mut app, &settings, &mut output_state);
                 if !shutdown_in_progress {
@@ -732,6 +741,12 @@ fn spec_from_config(config: ProcessConfig) -> Result<ProcessSpec> {
         depends_on: config.depends_on.unwrap_or_default(),
         ready_check: config.ready_check,
         ready_timeout_ms: config.ready_timeout_ms.unwrap_or(config::DEFAULT_READY_TIMEOUT_MS),
+        health: config.health_check.map(|check| config::HealthSettings {
+            check,
+            interval_ms: config.health_interval_ms.unwrap_or(10_000),
+            timeout_ms: config.health_timeout_ms.unwrap_or(5_000),
+            retries: config.health_retries.unwrap_or(3),
+        }),
         tags: config.tags.unwrap_or_default(),
     })
 }
@@ -878,6 +893,7 @@ fn parse_cli_processes(args: &[String], restart_on_fail: bool, fail_on_zero: boo
             depends_on: Vec::new(),
             ready_check: None,
             ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         });
     }
@@ -1158,6 +1174,7 @@ fn parse_named_commands(cli: &Cli) -> Result<Vec<ProcessSpec>> {
             depends_on: Vec::new(),
             ready_check: None,
             ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         });
     }
@@ -1742,6 +1759,7 @@ mod tests {
             depends_on: Vec::new(),
             ready_check: None,
             ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         }
     }
@@ -1826,6 +1844,7 @@ mod tests {
             depends_on: Vec::new(),
             ready_check: None,
             ready_timeout_ms: crate::config::DEFAULT_READY_TIMEOUT_MS,
+            health: None,
             tags: Vec::new(),
         };
         assert_eq!(format_command(&spec), "cargo run -- help");

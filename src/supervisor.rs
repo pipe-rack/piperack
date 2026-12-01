@@ -1,6 +1,7 @@
 //! Owns child processes and schedules their startup and shutdown.
 
 mod graph;
+mod health;
 mod io;
 
 use std::collections::VecDeque;
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -20,6 +21,7 @@ use crate::output::StreamKind;
 use crate::process::ProcessSpec;
 
 use graph::Dependencies;
+use health::HealthPlan;
 use io::{check_tcp_readiness, force_kill, group_has_live_processes, read_stream, send_os_signal};
 
 pub struct Supervisor {
@@ -46,6 +48,10 @@ struct ManagedProcess {
     failures: u64,
     dependency_failures: Option<Vec<u64>>,
     log_readiness: Option<io::LogReadiness>,
+    port_checked: bool,
+    port_probe_generation: u64,
+    port_probe: Option<JoinHandle<()>>,
+    health_plan: Option<HealthPlan>,
     stop: Option<StopRequest>,
 }
 
@@ -56,6 +62,8 @@ struct Run {
     stdin: Option<ChildStdin>,
     readiness_task: Option<JoinHandle<()>>,
     readiness_deadline: Option<Instant>,
+    health_task: Option<JoinHandle<()>>,
+    health_failures: u32,
     fault: Option<String>,
     shutdown: Option<ShutdownStage>,
     exit: Option<std::io::Result<ExitStatus>>,
@@ -152,6 +160,14 @@ impl Supervisor {
                     }
                     _ => None,
                 };
+                let health_plan = spec
+                    .health
+                    .as_ref()
+                    .map(HealthPlan::new)
+                    .transpose()
+                    .with_context(|| {
+                        format!("process {:?} has an invalid health check", spec.name)
+                    })?;
                 Ok(ManagedProcess {
                     spec,
                     run: None,
@@ -165,6 +181,10 @@ impl Supervisor {
                     failures: 0,
                     dependency_failures: None,
                     log_readiness,
+                    port_checked: false,
+                    port_probe_generation: 0,
+                    port_probe: None,
+                    health_plan,
                     stop: None,
                 })
             })
@@ -295,6 +315,9 @@ impl Supervisor {
                 .iter()
                 .map(|&dep| self.processes[dep].spec.name.clone())
                 .collect();
+            if missing.is_empty() && self.needs_port_probe(id) {
+                continue;
+            }
             let process = &mut self.processes[id];
             if missing.is_empty() {
                 process.waiting_on.clear();
@@ -325,6 +348,67 @@ impl Supervisor {
         }
     }
 
+    fn needs_port_probe(&mut self, id: usize) -> bool {
+        let process = &mut self.processes[id];
+        let Some(ReadinessCheck::Tcp(port)) = process.spec.ready_check else {
+            return false;
+        };
+        if process.port_checked {
+            return false;
+        }
+        if process.port_probe.is_none() {
+            process.port_probe_generation += 1;
+            let probe = process.port_probe_generation;
+            let tx = self.event_tx.clone();
+            process.port_probe = Some(tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let busy = loop {
+                    if !io::tcp_connects(port).await {
+                        break false;
+                    }
+                    if Instant::now() >= deadline {
+                        break true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                let _ = tx
+                    .send(Event::ReadinessPortProbed { id, probe, busy })
+                    .await;
+            }));
+        }
+        true
+    }
+
+    pub fn port_probe_completed(&mut self, id: usize, probe: u64, busy: bool) {
+        let process = &mut self.processes[id];
+        if probe != process.port_probe_generation || process.port_probe.take().is_none() {
+            return;
+        }
+        let Some(ReadinessCheck::Tcp(port)) = process.spec.ready_check else {
+            return;
+        };
+        process.port_checked = true;
+        if busy {
+            let message = format!("port {port} is already in use before startup");
+            if self
+                .dependencies
+                .upstream
+                .iter()
+                .any(|deps| deps.contains(&id))
+            {
+                self.fail(
+                    id,
+                    format!("{message}; the readiness check could match another process"),
+                );
+            } else {
+                self.notices.push_back(Event::ProcessDiagnostic {
+                    id,
+                    message: format!("warning: {message}"),
+                });
+            }
+        }
+    }
+
     fn start(&mut self, id: usize) -> Result<()> {
         let process = &self.processes[id];
         let spec = &process.spec;
@@ -333,36 +417,24 @@ impl Supervisor {
         } else {
             spec.pre_cmd
                 .as_deref()
-                .map(shell_words::split)
+                .map(io::parse_command_line)
                 .transpose()
                 .context("failed to parse pre_cmd")?
                 .filter(|parts| !parts.is_empty())
         };
         let (phase, mut command) = match pre {
             Some(parts) => {
-                let mut command = Command::new(&parts[0]);
-                command.args(&parts[1..]).stdin(Stdio::null());
+                let mut command = io::configured_command(spec, &parts[0], &parts[1..]);
+                command.stdin(Stdio::null());
                 (Phase::PreCommand, command)
             }
             None => {
-                let mut command = Command::new(&spec.cmd);
-                command.args(&spec.args).stdin(Stdio::piped());
+                let mut command = io::configured_command(spec, &spec.cmd, &spec.args);
+                command.stdin(Stdio::piped());
                 (Phase::Main, command)
             }
         };
-        if let Some(cwd) = &spec.cwd {
-            command.current_dir(cwd);
-        }
-        command.envs(&spec.env);
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        #[cfg(unix)]
-        command.process_group(0);
-        #[cfg(windows)]
-        command.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = command.spawn().with_context(|| {
             if phase == Phase::PreCommand {
@@ -429,6 +501,7 @@ impl Supervisor {
         let stdin = child.stdin.take();
         self.processes[id].pre_completed = false;
         if phase == Phase::Main {
+            self.processes[id].port_checked = false;
             self.processes[id].ignored_on_restart.clear();
             if self.processes[id].spec.restart_with_deps {
                 self.processes[id].dependency_failures = Some(
@@ -446,6 +519,8 @@ impl Supervisor {
             stdin,
             readiness_task,
             readiness_deadline,
+            health_task: None,
+            health_failures: 0,
             fault: None,
             shutdown: None,
             exit: None,
@@ -482,10 +557,57 @@ impl Supervisor {
     fn set_ready(&mut self, id: usize) {
         if !self.processes[id].ready {
             self.processes[id].ready = true;
-            if let Some(run) = self.processes[id].run.as_mut() {
+            let process = &mut self.processes[id];
+            if let Some(run) = process.run.as_mut() {
                 run.readiness_deadline = None;
+                if let Some(plan) = process.health_plan.clone() {
+                    let task = plan.watch(
+                        process.spec.clone(),
+                        id,
+                        process.generation,
+                        self.event_tx.clone(),
+                    );
+                    run.health_task = Some(tokio::spawn(task));
+                }
             }
             self.notices.push_back(Event::ProcessReady { id });
+        }
+    }
+
+    pub fn health_result(&mut self, id: usize, generation: u64, result: Result<(), String>) {
+        self.poll_exit(id);
+        let process = &mut self.processes[id];
+        if process.generation != generation || !process.ready || process.stop.is_some() {
+            return;
+        }
+        let (Some(run), Some(plan)) = (&mut process.run, &process.health_plan) else {
+            return;
+        };
+        if run.exit.is_some() || run.fault.is_some() {
+            return;
+        }
+        match result {
+            Ok(()) if run.health_failures == 0 => {}
+            Ok(()) => {
+                run.health_failures = 0;
+                self.notices.push_back(Event::ProcessDiagnostic {
+                    id,
+                    message: "health check recovered".to_string(),
+                });
+            }
+            Err(error) => {
+                run.health_failures += 1;
+                let message = format!(
+                    "health check failed ({}/{}): {error}",
+                    run.health_failures, plan.retries
+                );
+                if run.health_failures >= plan.retries {
+                    self.flag_fault(id, message);
+                } else {
+                    self.notices
+                        .push_back(Event::ProcessDiagnostic { id, message });
+                }
+            }
         }
     }
 
@@ -525,6 +647,7 @@ impl Supervisor {
         process.ready = false;
         if let Some(run) = process.run.as_mut() {
             run.fault = Some(reason.clone());
+            run.cancel_checks();
         }
         self.notices
             .push_back(Event::ProcessUnhealthy { id, reason });
@@ -582,6 +705,13 @@ impl Supervisor {
         process.ready = false;
         process.retry_at = None;
         process.pre_completed = false;
+        process.port_checked = false;
+        if let Some(probe) = process.port_probe.take() {
+            probe.abort();
+        }
+        if let Some(run) = process.run.as_mut() {
+            run.cancel_checks();
+        }
         process.waiting_on.clear();
         process.ignored_on_restart.clear();
         process.dependency_failures = None;
@@ -601,9 +731,7 @@ impl Supervisor {
                 Ok(Some(status)) => Ok(status),
                 Err(error) => Err(error),
             };
-            if let Some(task) = run.readiness_task.take() {
-                task.abort();
-            }
+            run.cancel_checks();
             // The leader can exit while commands it launched are still in the group.
             force_kill(&mut run.child, run.pid);
             process.ready &=
@@ -663,6 +791,7 @@ impl Supervisor {
         process.failures += 1;
         process.pending = false;
         process.pre_completed = false;
+        process.port_checked = false;
         process.waiting_on.clear();
         self.notices.push_back(Event::ProcessFailed { id, error });
     }
@@ -727,6 +856,17 @@ impl Supervisor {
     pub async fn send_input_bytes_to_all(&mut self, bytes: &[u8]) {
         for id in 0..self.processes.len() {
             let _ = self.send_input_bytes(id, bytes).await;
+        }
+    }
+}
+
+impl Run {
+    fn cancel_checks(&mut self) {
+        for task in [self.readiness_task.take(), self.health_task.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
         }
     }
 }

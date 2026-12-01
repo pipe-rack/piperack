@@ -37,6 +37,16 @@ pub enum Event {
     ReadinessPassed { id: usize, generation: u64 },
     /// A process is waiting on its dependencies to become ready.
     ProcessWaiting { id: usize, deps: Vec<String> },
+    /// A local TCP port was checked before a process could start.
+    ReadinessPortProbed { id: usize, probe: u64, busy: bool },
+    /// A periodic check returned for a specific process launch.
+    HealthResult {
+        id: usize,
+        generation: u64,
+        result: Result<(), String>,
+    },
+    /// A lifecycle diagnostic to display in the process log.
+    ProcessDiagnostic { id: usize, message: String },
     /// An explicit restart bypassed dependencies that are unavailable.
     RestartIgnoringDependencies { id: usize, deps: Vec<String> },
     /// A service is restarting because its dependencies recovered.

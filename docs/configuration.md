@@ -97,7 +97,7 @@ Define how Piperack knows a process is ready for `depends_on`.
 
 Set `ready_timeout_ms` per service to change the default of 60,000 milliseconds. A value of `0` waits indefinitely. On timeout, Piperack logs the missing condition, stops the service, and applies the configured failure policy. Increase the timeout for services that compile or initialize during startup. Piperack rejects an invalid log regex or a TCP port of zero before launch.
 
-TCP checks accept servers bound to IPv4 or IPv6 loopback. Log checks ignore ANSI escapes. Patterns that need an end-of-line assertion wait until the line ends.
+TCP checks accept servers bound to IPv4 or IPv6 loopback. Piperack probes the port before running `pre_cmd` and gives an existing listener up to two seconds to release it. An occupied port produces a warning. If another configured service depends on this process, the occupied port is a startup failure because the check could match the existing listener. Use a log readiness check when a separately managed container is intentionally already listening. Log checks ignore ANSI escapes. Patterns that need an end-of-line assertion wait until the line ends.
 
 **TCP Port:**
 ```toml
@@ -113,6 +113,25 @@ ready_check = { log = "Listening on port .*" }
 ```toml
 ready_check = { delay = 5000 } # milliseconds
 ```
+
+### Health Checks
+
+Health checks are optional and start after readiness. Configure one check per process:
+
+```toml
+health_check = { http = "http://localhost:8080/health" }
+health_interval_ms = 10000
+health_timeout_ms = 5000
+health_retries = 3
+```
+
+| Check | Healthy when |
+| :--- | :--- |
+| `{ http = "http://localhost:8080/health" }` | The URL returns a 2xx HTTP status. |
+| `{ cmd = "pg_isready" }` | The command exits successfully in the service's working directory and environment. |
+| `{ tcp = 8080 }` | A TCP connection reaches the local port. |
+
+The numbers shown above are the defaults. Command checks use the same local project configuration and direct argument handling as `cmd` and `pre_cmd`. Piperack logs failed checks and recoveries. Once a service reaches the configured number of consecutive failures, Piperack stops it and applies the failure and restart policies. A successful check resets the count. HTTP or command checks can detect problems that a TCP connect may miss.
 
 ## Example Configuration
 

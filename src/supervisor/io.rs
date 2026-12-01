@@ -3,11 +3,36 @@ use std::time::Duration;
 use regex::Regex;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 use crate::events::{Event, ProcessSignal};
 use crate::output::StreamKind;
+use crate::process::ProcessSpec;
+
+/// Tokenizes a literal command line from the local project manifest.
+pub(super) fn parse_command_line(line: &str) -> anyhow::Result<Vec<String>> {
+    let parts = shell_words::split(line)?;
+    if parts.first().is_some_and(String::is_empty) || parts.iter().any(|part| part.contains('\0')) {
+        anyhow::bail!("command contains an empty executable or a NUL byte");
+    }
+    Ok(parts)
+}
+
+/// Builds a command from the same trusted local project configuration used by `cmd`.
+/// Program and arguments are passed directly to the OS. This never inserts a shell.
+pub(super) fn configured_command(spec: &ProcessSpec, program: &str, args: &[String]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args).envs(&spec.env).kill_on_drop(true);
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+    command
+}
 
 #[cfg(unix)]
 pub(super) fn send_os_signal(pid: u32, signal: ProcessSignal) {
@@ -265,7 +290,13 @@ pub(super) async fn tcp_connects(port: u16) -> bool {
     let v4 = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
     let v6 = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port));
     let (v4, v6) = tokio::join!(v4, v6);
-    v4.is_ok() || v6.is_ok()
+    [v4, v6].into_iter().filter_map(Result::ok).any(|stream| {
+        // A loopback connect can rarely choose its destination as its own source.
+        match (stream.local_addr(), stream.peer_addr()) {
+            (Ok(local), Ok(peer)) => local != peer,
+            _ => false,
+        }
+    })
 }
 
 pub(super) async fn check_tcp_readiness(
