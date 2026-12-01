@@ -1220,6 +1220,8 @@ dependencies = [
  "strip-ansi-escapes",
  "tokio",
  "toml",
+ "unicode-segmentation",
+ "unicode-width",
  "windows-sys 0.52.0",
 ]
 

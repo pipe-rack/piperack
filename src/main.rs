@@ -8,6 +8,7 @@ mod ansi;
 mod clipboard;
 mod app;
 mod config;
+mod display;
 mod events;
 mod output;
 mod process;
@@ -32,7 +33,7 @@ use tokio::sync::mpsc;
 use crate::app::{App, AppAction};
 use crate::config::ProcessConfig;
 use crate::events::{Event, ProcessSignal};
-use crate::output::StreamKind;
+use crate::output::{strip_process_prefix, StreamKind};
 use crate::process::{ProcessSpec, ProcessState};
 use crate::supervisor::{ShutdownConfig, Supervisor};
 use crate::update::check_for_update;
@@ -1312,7 +1313,7 @@ impl OutputState {
             .map(|p| p.spec.name.as_str())
             .unwrap_or("process");
         let color = app.processes.get(id).and_then(|p| p.spec.color.as_deref());
-        let cleaned = strip_existing_prefix(name, line);
+        let cleaned = strip_process_prefix(name, line);
         let mut prefix = self.format_prefix(name, id, settings);
         if self.prefix_colors {
             prefix = apply_color(&prefix, color);
@@ -1393,12 +1394,10 @@ fn render_template(template: &str, name: &str, index: usize, time: &str) -> Stri
 
 fn apply_prefix_length(prefix: String, length: Option<usize>) -> String {
     let Some(length) = length else { return prefix };
-    let mut out = prefix;
-    if out.len() > length {
-        out.truncate(length);
-    } else if out.len() < length {
-        out.push_str(&" ".repeat(length - out.len()));
-    }
+    let fitted = display::fit(&prefix, length);
+    let padding = length.saturating_sub(display::width(fitted));
+    let mut out = fitted.to_string();
+    out.extend(std::iter::repeat_n(' ', padding));
     out
 }
 
@@ -1419,22 +1418,6 @@ fn apply_color(prefix: &str, color: Option<&str>) -> String {
     } else {
         format!("\u{1b}[{}m{}\u{1b}[0m", code, prefix)
     }
-}
-
-fn strip_existing_prefix(name: &str, text: &str) -> String {
-    let candidates = [
-        format!("[{}] ", name),
-        format!("[{}]", name),
-        format!("{} \u{203a} ", name),
-        format!("{}: ", name),
-        format!("{} - ", name),
-    ];
-    for candidate in candidates {
-        if let Some(rest) = text.strip_prefix(&candidate) {
-            return rest.trim_start().to_string();
-        }
-    }
-    text.to_string()
 }
 
 fn format_command(spec: &ProcessSpec) -> String {
@@ -1872,10 +1855,10 @@ mod tests {
 
     #[test]
     fn strip_existing_prefix_matches_known_formats() {
-        assert_eq!(strip_existing_prefix("api", "[api] hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api \u{203a} hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api: hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "api - hello"), "hello");
-        assert_eq!(strip_existing_prefix("api", "hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "[api] hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "api \u{203a} hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "api: hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "api - hello"), "hello");
+        assert_eq!(strip_process_prefix("api", "hello"), "hello");
     }
 }

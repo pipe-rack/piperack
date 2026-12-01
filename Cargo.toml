@@ -11,6 +11,8 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "net", "signal"] }
 ratatui = "0.26"
+unicode-segmentation = "1.12"
+unicode-width = "0.1"
 crossterm = "0.27"
 shell-words = "1"
 strip-ansi-escapes = "0.2"

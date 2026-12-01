@@ -109,6 +109,8 @@ Restarting a group stops its selected processes in reverse dependency order and 
 
 Piperack restores the terminal and starts ordered shutdown if the TUI fails. A forced operating-system kill such as `kill -9` prevents Piperack from running its cleanup.
 
+The log view truncates long lines to fit the terminal width. Copying a selected row preserves its full text. JSON formatting, filtering, searching, and mouse selection use the displayed rows.
+
 ## TUI Controls
 
 Once Piperack is running, use these keys to interact with the interface.

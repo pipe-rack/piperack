@@ -40,6 +40,7 @@ pub struct TimelineEntry {
 pub struct LogBuffer {
     max_lines: usize,
     lines: VecDeque<LogLine>,
+    dropped: u64,
 }
 
 impl LogBuffer {
@@ -48,6 +49,7 @@ impl LogBuffer {
         Self {
             max_lines,
             lines: VecDeque::with_capacity(max_lines.min(1024)),
+            dropped: 0,
         }
     }
 
@@ -59,6 +61,7 @@ impl LogBuffer {
         self.lines.push_back(line);
         while self.lines.len() > self.max_lines {
             self.lines.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
             dropped = true;
         }
         dropped
@@ -67,6 +70,14 @@ impl LogBuffer {
     /// Returns the number of lines currently in the buffer.
     pub fn len(&self) -> usize {
         self.lines.len()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    pub fn last(&self) -> Option<&LogLine> {
+        self.lines.back()
     }
 
     /// Returns an iterator over the lines in the buffer.
@@ -80,6 +91,7 @@ impl LogBuffer {
 pub struct TimelineBuffer {
     max_lines: usize,
     entries: VecDeque<TimelineEntry>,
+    dropped: u64,
 }
 
 impl TimelineBuffer {
@@ -88,6 +100,7 @@ impl TimelineBuffer {
         Self {
             max_lines,
             entries: VecDeque::with_capacity(max_lines.min(1024)),
+            dropped: 0,
         }
     }
 
@@ -99,6 +112,7 @@ impl TimelineBuffer {
         self.entries.push_back(entry);
         while self.entries.len() > self.max_lines {
             self.entries.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
             dropped = true;
         }
         dropped
@@ -107,6 +121,10 @@ impl TimelineBuffer {
     /// Returns the number of entries currently in the buffer.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// Returns an iterator over the entries in the buffer.
@@ -124,6 +142,24 @@ pub fn sanitize_text(text: &str, strip_ansi: bool) -> String {
     }
     let stripped = strip(text.as_bytes());
     String::from_utf8_lossy(&stripped).to_string()
+}
+
+pub fn strip_process_prefix<'a>(name: &str, text: &'a str) -> &'a str {
+    if let Some(rest) = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix(']'))
+    {
+        return rest.trim_start();
+    }
+    if let Some(rest) = text.strip_prefix(name) {
+        for marker in [" › ", ": ", " - "] {
+            if let Some(rest) = rest.strip_prefix(marker) {
+                return rest.trim_start();
+            }
+        }
+    }
+    text
 }
 
 pub fn format_json(text: &str) -> String {
